@@ -1,0 +1,314 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"addons-archive/internal/core"
+	_ "modernc.org/sqlite"
+)
+
+type State struct {
+	Families   map[string]int64  `json:"families"`
+	FamilySigs map[string]string `json:"family_sigs"`
+	Meta       *int64            `json:"meta"`
+	MetaFiles  map[string]string `json:"meta_files"`
+}
+
+func main() {
+	root := os.Getenv("DATA_ROOT")
+	if root == "" { root = "data" }
+	token := os.Getenv("ZENODO_TOKEN")
+	if token == "" { fmt.Fprintln(os.Stderr, "ZENODO_TOKEN required"); os.Exit(1) }
+	if err := run(root, token); err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
+}
+
+func run(root, token string) error {
+	statePath := filepath.Join(root, "zenodo-state.json")
+	state := loadState(statePath)
+	if state.Families == nil { state.Families = map[string]int64{} }
+	if state.FamilySigs == nil { state.FamilySigs = map[string]string{} }
+	if state.MetaFiles == nil { state.MetaFiles = map[string]string{} }
+	names := loadFamilyNames(filepath.Join(root, "archive.db"))
+	familiesDir := filepath.Join(root, "families")
+	entries, err := os.ReadDir(familiesDir)
+	if err != nil { return err }
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, e := range entries {
+		if !e.IsDir() { continue }
+		fam := e.Name()
+		sig, err := familySignature(filepath.Join(familiesDir, fam))
+		if err != nil { return err }
+		if id, ok := state.Families[fam]; ok && state.FamilySigs[fam] == sig && id != 0 {
+			continue
+		}
+		title := names[fam]
+		if title == "" { title = fam }
+		if err := publishFamily(root, token, &state, fam, title, sig); err != nil { return err }
+		saveState(statePath, state)
+	}
+	if err := syncMeta(root, token, &state); err != nil { return err }
+	saveState(statePath, state)
+	return nil
+}
+
+func loadState(path string) State {
+	b, err := os.ReadFile(path)
+	if err != nil { return State{Families: map[string]int64{}, FamilySigs: map[string]string{}, MetaFiles: map[string]string{}} }
+	var s State
+	if json.Unmarshal(b, &s) != nil { return State{Families: map[string]int64{}, FamilySigs: map[string]string{}, MetaFiles: map[string]string{}} }
+	if s.Families == nil { s.Families = map[string]int64{} }
+	if s.FamilySigs == nil { s.FamilySigs = map[string]string{} }
+	if s.MetaFiles == nil { s.MetaFiles = map[string]string{} }
+	return s
+}
+func saveState(path string, s State) {
+	b, _ := json.MarshalIndent(s, "", " ")
+	os.WriteFile(path, b, 0o644)
+}
+
+func familySignature(dir string) (string, error) {
+	out, err := core.Git(dir, nil, "for-each-ref", "--format=%(refname) %(objectname)")
+	if err != nil { return "", err }
+	h := sha256.Sum256([]byte(out))
+	return fmt.Sprintf("%x", h[:]), nil
+}
+func fileSHA(p string) (string, error) {
+	b, err := os.ReadFile(p)
+	if err != nil { return "", err }
+	h := sha256.Sum256(b)
+	return fmt.Sprintf("%x", h[:]), nil
+}
+
+func loadFamilyNames(dbPath string) map[string]string {
+	res := map[string]string{}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil { return res }
+	defer db.Close()
+	rows, err := db.Query(`SELECT family, name FROM repos WHERE family IS NOT NULL`)
+	if err != nil { return res }
+	defer rows.Close()
+	for rows.Next() {
+		var fam, name string
+		if rows.Scan(&fam, &name) == nil {
+			if !strings.HasSuffix(fam, ".git") { fam = fam + ".git" }
+			res[fam] = name
+		}
+	}
+	return res
+}
+
+func api(token, method, url string, body any) (map[string]any, error) {
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		v, status, err := apiOnce(token, method, url, body)
+		if err == nil { return v, nil }
+		if status >= 400 && status < 500 { return nil, err }
+		last = err
+		time.Sleep(time.Duration(2*(attempt+1)) * time.Second)
+	}
+	return nil, last
+}
+func apiOnce(token, method, url string, body any) (map[string]any, int, error) {
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, url, r)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", "addon/1.0")
+	if body != nil { req.Header.Set("Content-Type", "application/json") }
+	resp, err := core.HTTPClient.Do(req)
+	if err != nil { return nil, 0, err }
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 { return nil, resp.StatusCode, fmt.Errorf("http %d: %s", resp.StatusCode, string(b)) }
+	if len(b) == 0 { return nil, resp.StatusCode, nil }
+	var v map[string]any
+	if err := json.Unmarshal(b, &v); err != nil { return nil, resp.StatusCode, err }
+	return v, resp.StatusCode, nil
+}
+
+func createDeposition(token string) (map[string]any, error) {
+	return api(token, "POST", core.ZenodoBase+"/deposit/depositions", map[string]any{})
+}
+func getDeposition(token string, id int64) (map[string]any, error) {
+	return api(token, "GET", fmt.Sprintf("%s/deposit/depositions/%d", core.ZenodoBase, id), nil)
+}
+func newVersion(token string, id int64) (map[string]any, error) {
+	resp, err := api(token, "POST", fmt.Sprintf("%s/deposit/depositions/%d/actions/newversion", core.ZenodoBase, id), map[string]any{})
+	if err != nil {
+		// try resume draft
+		dep, e2 := getDeposition(token, id)
+		if e2 != nil { return nil, err }
+		if links, _ := dep["links"].(map[string]any); links != nil {
+			if draftURL, _ := links["latest_draft"].(string); draftURL != "" {
+				return fetchJSON(token, draftURL)
+			}
+		}
+		return nil, err
+	}
+	links, _ := resp["links"].(map[string]any)
+	if links != nil {
+		if draftURL, _ := links["latest_draft"].(string); draftURL != "" {
+			if _, ok := links["files"]; !ok {
+				return fetchJSON(token, draftURL)
+			}
+		}
+	}
+	return resp, nil
+}
+func fetchJSON(token, url string) (map[string]any, error) {
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", "addon/1.0")
+	resp, err := core.HTTPClient.Do(req)
+	if err != nil { return nil, err }
+	defer resp.Body.Close()
+	var v map[string]any
+	return v, json.NewDecoder(resp.Body).Decode(&v)
+}
+func setMetadata(token string, id int64, meta map[string]any) error {
+	_, err := api(token, "PUT", fmt.Sprintf("%s/deposit/depositions/%d", core.ZenodoBase, id), map[string]any{"metadata": meta})
+	return err
+}
+func publish(token string, id int64) error {
+	_, err := api(token, "POST", fmt.Sprintf("%s/deposit/depositions/%d/actions/publish", core.ZenodoBase, id), map[string]any{})
+	return err
+}
+
+func uploadFile(token, filesURL, name, path string) error {
+	for attempt := 0; attempt < 5; attempt++ {
+		err := uploadOnce(token, filesURL, name, path)
+		if err == nil { return nil }
+		time.Sleep(time.Duration(5*(1<<attempt)) * time.Second)
+	}
+	return fmt.Errorf("upload failed: %s", name)
+}
+func uploadOnce(token, filesURL, name, path string) error {
+	f, err := os.Open(path)
+	if err != nil { return err }
+	defer f.Close()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, err := w.CreateFormFile("file", filepath.Base(path))
+	if err != nil { return err }
+	if _, err := io.Copy(part, f); err != nil { return err }
+	w.WriteField("name", name)
+	w.Close()
+	req, _ := http.NewRequest("POST", filesURL, &buf)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	resp, err := core.HTTPClient.Do(req)
+	if err != nil { return err }
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 { b,_ := io.ReadAll(resp.Body); return fmt.Errorf("http %d: %s", resp.StatusCode, string(b)) }
+	return nil
+}
+func deleteFile(token, bucket, name string) {
+	req, _ := http.NewRequest("DELETE", bucket+"/"+name, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := core.HTTPClient.Do(req)
+	if err == nil { resp.Body.Close() }
+}
+
+func tarFamily(familiesDir, family string) (string, error) {
+	tmp, err := os.CreateTemp("", "fam-*.tar.gz")
+	if err != nil { return "", err }
+	tmp.Close()
+	cmd := exec.Command("tar", "-czf", tmp.Name(), "-C", familiesDir, family)
+	out, err := cmd.CombinedOutput()
+	if err != nil { os.Remove(tmp.Name()); return "", fmt.Errorf("tar: %v: %s", err, out) }
+	return tmp.Name(), nil
+}
+
+func publishFamily(root, token string, state *State, family, title, sig string) error {
+	meta := map[string]any{
+		"upload_type": "dataset", "title": title, "version": core.Today(),
+		"access_right": "open", "creators": []map[string]any{{"name": "addon-archive"}},
+		"description": "Family bare repo for addon family " + family,
+	}
+	var info map[string]any
+	var err error
+	if id, ok := state.Families[family]; ok && id != 0 {
+		dep, e := getDeposition(token, id)
+		if e != nil { return e }
+		if dep["state"] == "done" { info, err = newVersion(token, id) } else { info = dep }
+	} else {
+		info, err = createDeposition(token)
+	}
+	if err != nil { return err }
+	id := int64(info["id"].(float64))
+	links := info["links"].(map[string]any)
+	bucket := links["bucket"].(string)
+	filesURL := links["files"].(string)
+
+	tmp, err := tarFamily(filepath.Join(root, "families"), family)
+	if err != nil { return err }
+	defer os.Remove(tmp)
+	deleteFile(token, bucket, family+".tar.gz")
+	if err := uploadFile(token, filesURL, family+".tar.gz", tmp); err != nil { return err }
+	if err := setMetadata(token, id, meta); err != nil { return err }
+	if err := publish(token, id); err != nil { return err }
+	state.Families[family] = id
+	state.FamilySigs[family] = sig
+	return nil
+}
+
+func syncMeta(root, token string, state *State) error {
+	base := []string{"archive.db", "missing.md", "catalog.json"}
+	var files []string
+	for _, n := range base { if _, err := os.Stat(filepath.Join(root, n)); err == nil { files = append(files, n) } }
+	if len(files) == 0 { return nil }
+	changed := state.Meta == nil
+	for _, n := range files {
+		h, _ := fileSHA(filepath.Join(root, n))
+		if state.MetaFiles[n] != h { changed = true }
+	}
+	if !changed { return nil }
+	meta := map[string]any{
+		"upload_type": "dataset", "title": "addon-archive-meta", "version": core.Today(),
+		"access_right": "open", "creators": []map[string]any{{"name": "addon-archive"}},
+		"description": "Archive database, missing report, catalog snapshot, and sync state.",
+	}
+	var info map[string]any; var err error
+	if state.Meta == nil {
+		info, err = createDeposition(token)
+	} else {
+		dep, e := getDeposition(token, *state.Meta)
+		if e != nil { return e }
+		if dep["state"] == "done" { info, err = newVersion(token, *state.Meta) } else { info = dep }
+	}
+	if err != nil { return err }
+	id := int64(info["id"].(float64))
+	links := info["links"].(map[string]any)
+	bucket := links["bucket"].(string)
+	filesURL := links["files"].(string)
+	// save state with meta id before uploading
+	state.Meta = &id
+	state.MetaFiles["zenodo-state.json"] = "pending"
+	saveState(filepath.Join(root, "zenodo-state.json"), *state)
+	files = append(files, "zenodo-state.json")
+	for _, n := range files {
+		deleteFile(token, bucket, n)
+		if err := uploadFile(token, filesURL, n, filepath.Join(root, n)); err != nil { return err }
+		h, _ := fileSHA(filepath.Join(root, n))
+		state.MetaFiles[n] = h
+	}
+	if err := setMetadata(token, id, meta); err != nil { return err }
+	if err := publish(token, id); err != nil { return err }
+	return nil
+}
