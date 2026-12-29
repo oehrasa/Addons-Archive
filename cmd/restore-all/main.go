@@ -1,8 +1,6 @@
 package main
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"addons-archive/internal/core"
 )
@@ -20,6 +17,7 @@ func main() {
 	if root == "" {
 		root = "data"
 	}
+	root, _ = filepath.Abs(root)
 	if err := run(root); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -42,11 +40,15 @@ func download(u, dest string) error {
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("http %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(resp.Body)
+	f, err := os.Create(dest)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dest, b, 0o644)
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 func findRecord(title string) (map[string]any, error) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
@@ -73,50 +75,6 @@ func recFiles(rec map[string]any) map[string]string {
 		}
 	}
 	return out
-}
-func safeExtract(tarPath, dest string) error {
-	dest, _ = filepath.Abs(dest)
-	f, err := os.Open(tarPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dest, h.Name)
-		clean := filepath.Clean(target)
-		if clean != dest && !strings.HasPrefix(clean, dest+string(os.PathSeparator)) {
-			return fmt.Errorf("unsafe path in tar: %s", h.Name)
-		}
-		switch h.Typeflag {
-		case tar.TypeDir:
-			os.MkdirAll(clean, 0o755)
-		case tar.TypeReg:
-			os.MkdirAll(filepath.Dir(clean), 0o755)
-			out, err := os.OpenFile(clean, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(h.Mode))
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			out.Close()
-		}
-	}
-	return nil
 }
 func run(root string) error {
 	os.MkdirAll(filepath.Join(root, "families"), 0o755)
@@ -183,7 +141,7 @@ func run(root string) error {
 			os.Remove(tmp.Name())
 			return err
 		}
-		if err := safeExtract(tmp.Name(), filepath.Join(root, "families")); err != nil {
+		if err := core.SafeExtract(tmp.Name(), filepath.Join(root, "families")); err != nil {
 			os.Remove(tmp.Name())
 			return err
 		}

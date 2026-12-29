@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStrOr(t *testing.T) {
@@ -65,4 +66,25 @@ func TestSafeExtract_RejectsTraversal(t *testing.T) {
 	if err := SafeExtract(tarPath, filepath.Join(dir, "out")); err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+func TestFamilyLocker_SameNameSerializes(t *testing.T) {
+	var l FamilyLocker
+	var n int
+	done := make(chan struct{})
+	go func() {
+		unlock := l.Lock("a")
+		n++
+		time.Sleep(20 * time.Millisecond)
+		n++
+		unlock()
+		close(done)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	unlock := l.Lock("a")
+	if n != 2 {
+		t.Fatalf("expected 2, got %d", n)
+	}
+	unlock()
+	<-done
 }

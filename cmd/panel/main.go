@@ -23,6 +23,7 @@ func main() {
 	if len(os.Args) > 1 {
 		root = os.Args[1]
 	}
+	root, _ = filepath.Abs(root)
 	h := &handler{root: root}
 	fmt.Println("panel listening on http://" + port)
 	if err := http.ListenAndServe(port, h); err != nil {

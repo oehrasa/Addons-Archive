@@ -153,6 +153,7 @@ func run(root string, limit int) error {
 
 	// phase 2: fetch/clone in parallel (bounded)
 	var mu sync.Mutex
+	var fl core.FamilyLocker
 	var gitFailures []string
 	workers := 4
 	if len(jobs) < workers {
@@ -170,11 +171,11 @@ func run(root string, limit int) error {
 			var ferr error
 			fam := j.family
 			if fam != "" {
+				unlock := fl.Lock(fam)
 				ferr = fetch(families, fam, j.url, j.rid)
+				unlock()
 			} else {
-				mu.Lock()
-				fam, ferr = addNew(db, families, j.url, j.rid)
-				mu.Unlock()
+				fam, ferr = addNew(db, families, j.url, j.rid, &mu, &fl)
 			}
 			mu.Lock()
 			if ferr != nil {
@@ -235,7 +236,7 @@ func fetch(families, family, url string, rid int64) error {
 	return pin(repoDir, rid)
 }
 
-func addNew(db *sql.DB, families, url string, rid int64) (string, error) {
+func addNew(db *sql.DB, families, url string, rid int64, mu *sync.Mutex, fl *core.FamilyLocker) (string, error) {
 	tmp, err := os.MkdirTemp(filepath.Dir(families), "clone-")
 	if err != nil {
 		return "", err
@@ -254,6 +255,7 @@ func addNew(db *sql.DB, families, url string, rid int64) (string, error) {
 		return "", nil
 	}
 	family := roots[0]
+	mu.Lock()
 	for _, r := range roots {
 		var f string
 		if err := db.QueryRow(`SELECT family FROM roots WHERE root=?`, r).Scan(&f); err == nil {
@@ -261,6 +263,10 @@ func addNew(db *sql.DB, families, url string, rid int64) (string, error) {
 			break
 		}
 	}
+	mu.Unlock()
+
+	unlock := fl.Lock(family)
+	defer unlock()
 	repoDir := filepath.Join(families, family+".git")
 	if _, err := os.Stat(repoDir); os.IsNotExist(err) {
 		if _, err := core.Git("", nil, "init", "--quiet", "--bare", repoDir); err != nil {
@@ -270,9 +276,11 @@ func addNew(db *sql.DB, families, url string, rid int64) (string, error) {
 	if err := fetch(families, family, tmp, rid); err != nil {
 		return "", err
 	}
+	mu.Lock()
 	for _, r := range roots {
 		db.Exec(`INSERT OR IGNORE INTO roots VALUES(?,?)`, r, family)
 	}
+	mu.Unlock()
 	return family, nil
 }
 

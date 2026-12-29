@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -265,4 +266,24 @@ func SafeExtract(tarPath, dest string) error {
 		}
 	}
 	return nil
+}
+
+type FamilyLocker struct {
+	mu sync.Mutex
+	m  map[string]*sync.Mutex
+}
+
+func (l *FamilyLocker) Lock(name string) func() {
+	l.mu.Lock()
+	if l.m == nil {
+		l.m = map[string]*sync.Mutex{}
+	}
+	m := l.m[name]
+	if m == nil {
+		m = &sync.Mutex{}
+		l.m[name] = m
+	}
+	l.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }

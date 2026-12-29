@@ -32,6 +32,7 @@ func main() {
 	if root == "" {
 		root = "data"
 	}
+	root, _ = filepath.Abs(root)
 	token := os.Getenv("ZENODO_TOKEN")
 	if token == "" {
 		fmt.Fprintln(os.Stderr, "ZENODO_TOKEN required")
@@ -270,22 +271,30 @@ func uploadOnce(token, filesURL, name, path string) error {
 		return err
 	}
 	defer f.Close()
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	part, err := w.CreateFormFile("file", filepath.Base(path))
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(part, f); err != nil {
-		return err
-	}
-	w.WriteField("name", name)
-	w.Close()
-	req, _ := http.NewRequest("POST", filesURL, &buf)
+	pr, pw := io.Pipe()
+	w := multipart.NewWriter(pw)
+	go func() {
+		part, err := w.CreateFormFile("file", filepath.Base(path))
+		if err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		if _, err := io.Copy(part, f); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		if err := w.WriteField("name", name); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.CloseWithError(w.Close())
+	}()
+	req, _ := http.NewRequest("POST", filesURL, pr)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	resp, err := core.HTTPClient.Do(req)
 	if err != nil {
+		_ = pr.Close()
 		return err
 	}
 	defer resp.Body.Close()

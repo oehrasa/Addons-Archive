@@ -1,8 +1,6 @@
 package main
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"database/sql"
 	"fmt"
 	"io"
@@ -26,6 +24,7 @@ func main() {
 	if root == "" {
 		root = "data"
 	}
+	root, _ = filepath.Abs(root)
 	if err := run(root, family); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -82,7 +81,7 @@ func run(root, family string) error {
 		return err
 	}
 	tmp.Close()
-	return safeExtract(tmp.Name(), destDir)
+	return core.SafeExtract(tmp.Name(), destDir)
 }
 func findRecord(title string) (map[string]any, error) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
@@ -112,52 +111,4 @@ func recFiles(rec map[string]any) map[string]string {
 		}
 	}
 	return out
-}
-func safeExtract(tarPath, dest string) error {
-	dest, _ = filepath.Abs(dest)
-	f, err := os.Open(tarPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dest, h.Name)
-		clean := filepath.Clean(target)
-		if clean != dest && !strings.HasPrefix(clean, dest+string(os.PathSeparator)) {
-			return fmt.Errorf("unsafe path in tar: %s", h.Name)
-		}
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(clean, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(clean, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(h.Mode))
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			out.Close()
-		}
-	}
-	return nil
 }
