@@ -156,7 +156,7 @@ def tar_family(d):
     return Path(tmp)
 
 
-def publish_family(family, title):
+def publish_family(family, title, sig):
     state = load_state()
     metadata = {
         "upload_type": "dataset",
@@ -185,6 +185,7 @@ def publish_family(family, title):
     set_metadata(info["id"], metadata)
     publish(info["id"])
     state["families"][family] = info["id"]
+    state.setdefault("family_sigs", {})[family] = sig
     save_state(state)
 
 
@@ -237,8 +238,12 @@ def main():
     state = load_state()
     names = load_family_names()
     for d in sorted(FAMILIES.iterdir()):
-        if d.is_dir() and state["families"].get(d.name) != family_signature(d):
-            publish_family(d.name, names.get(d.name) or d.name)
+        if not d.is_dir():
+            continue
+        sig = family_signature(d)
+        if state.get("family_sigs", {}).get(d.name) == sig and d.name in state.get("families", {}):
+            continue
+        publish_family(d.name, names.get(d.name) or d.name, sig)
     sync_meta()
 
 
