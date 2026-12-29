@@ -1,6 +1,12 @@
 package core
 
-import "testing"
+import (
+	"archive/tar"
+	"compress/gzip"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestStrOr(t *testing.T) {
 	if strOr(nil, "x") != "x" {
@@ -18,5 +24,45 @@ func TestForkHasUniqueCommits_NoParent(t *testing.T) {
 	info := map[string]any{"fork": true, "full_name": "u/repo", "default_branch": "main"}
 	if !ForkHasUniqueCommits(info, 2) {
 		t.Fatal("no parent info should keep fork")
+	}
+}
+
+func TestSafeExtract(t *testing.T) {
+	dir := t.TempDir()
+	tarPath := filepath.Join(dir, "t.tar.gz")
+	f, _ := os.Create(tarPath)
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	body := []byte("hello")
+	tw.WriteHeader(&tar.Header{Name: "a/b.txt", Mode: 0644, Size: int64(len(body))})
+	tw.Write(body)
+	tw.Close()
+	gz.Close()
+	f.Close()
+
+	dest := filepath.Join(dir, "out")
+	if err := SafeExtract(tarPath, dest); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dest, "a/b.txt"))
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("got %q %v", b, err)
+	}
+}
+
+func TestSafeExtract_RejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	tarPath := filepath.Join(dir, "bad.tar.gz")
+	f, _ := os.Create(tarPath)
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	body := []byte("x")
+	tw.WriteHeader(&tar.Header{Name: "../evil.txt", Mode: 0644, Size: int64(len(body))})
+	tw.Write(body)
+	tw.Close()
+	gz.Close()
+	f.Close()
+	if err := SafeExtract(tarPath, filepath.Join(dir, "out")); err == nil {
+		t.Fatal("expected error")
 	}
 }

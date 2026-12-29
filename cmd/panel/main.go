@@ -82,12 +82,21 @@ func validFamily(f string) bool {
 	return true
 }
 
+func exePath(name string) string {
+	if exe, err := os.Executable(); err == nil {
+		p := filepath.Join(filepath.Dir(exe), name)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return name
+}
 func startRun(root string) {
 	logf, _ := os.OpenFile("archive.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if logf == nil {
 		return
 	}
-	cmd := exec.Command("./archive", root)
+	cmd := exec.Command(exePath("archive"), root)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.Start()
@@ -97,7 +106,7 @@ func startRestore(root, family string) {
 	if logf == nil {
 		return
 	}
-	cmd := exec.Command("./restore", family)
+	cmd := exec.Command(exePath("restore"), family)
 	cmd.Env = append(os.Environ(), "DATA_ROOT="+root)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
