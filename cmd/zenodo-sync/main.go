@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +64,10 @@ func run(root, token string) error {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	// build work list
+	type work struct{ fam, title, sig string }
+	var todo []work
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -79,12 +84,27 @@ func run(root, token string) error {
 		if title == "" {
 			title = fam
 		}
-		if err := publishFamily(root, token, &state, fam, title, sig); err != nil {
+		todo = append(todo, work{fam: fam, title: title, sig: sig})
+	}
+	fmt.Printf("%d families to publish (%d total)\n", len(todo), len(entries))
+
+	done := 0
+	for _, w := range todo {
+		fmt.Printf("[%d/%d] %s\n", done+1, len(todo), w.title)
+		if err := publishFamily(root, token, &state, w.fam, w.title, w.sig); err != nil {
 			return err
 		}
 		saveState(statePath, state)
+		done++
+		// checkpoint state to Zenodo so a timeout doesn't lose progress
+		if done%10 == 0 {
+			if err := syncMeta(root, token, &state, true); err != nil {
+				return err
+			}
+			saveState(statePath, state)
+		}
 	}
-	if err := syncMeta(root, token, &state); err != nil {
+	if err := syncMeta(root, token, &state, true); err != nil {
 		return err
 	}
 	saveState(statePath, state)
@@ -239,6 +259,34 @@ func newVersion(token string, id int64) (map[string]any, error) {
 	}
 	return resp, nil
 }
+func findRecordByTitle(title string) (int64, bool) {
+	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
+	req, err := http.NewRequest("GET", core.ZenodoBase+"/records?q="+q+"&size=1&sort=mostrecent&all_versions=1", nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("User-Agent", core.UserAgent)
+	var data map[string]any
+	if err := core.DoJSON(req, &data); err != nil {
+		return 0, false
+	}
+	hits, _ := data["hits"].(map[string]any)
+	items, _ := hits["hits"].([]any)
+	if len(items) == 0 {
+		return 0, false
+	}
+	rec, _ := items[0].(map[string]any)
+	md, _ := rec["metadata"].(map[string]any)
+	if t, _ := md["title"].(string); t != title {
+		return 0, false
+	}
+	idf, _ := rec["id"].(float64)
+	if idf == 0 {
+		return 0, false
+	}
+	return int64(idf), true
+}
+
 func fetchJSON(token, url string) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -377,7 +425,16 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	}
 	var info map[string]any
 	var err error
-	if id, ok := state.Families[family]; ok && id != 0 {
+	id, hasID := state.Families[family]
+	if !hasID || id == 0 {
+		// resume after lost state: reuse existing record instead of creating duplicate
+		if found, ok := findRecordByTitle(title); ok {
+			id = found
+			hasID = true
+			fmt.Printf("resume: found existing record for %s (%d)\n", title, id)
+		}
+	}
+	if hasID && id != 0 {
 		dep, e := getDeposition(token, id)
 		if e != nil {
 			return e
@@ -393,7 +450,7 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	if err != nil {
 		return err
 	}
-	id := int64(info["id"].(float64))
+	id = int64(info["id"].(float64))
 	links := info["links"].(map[string]any)
 	bucket := links["bucket"].(string)
 
@@ -417,7 +474,7 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	return nil
 }
 
-func syncMeta(root, token string, state *State) error {
+func syncMeta(root, token string, state *State, force bool) error {
 	base := []string{"archive.db", "missing.md", "catalog.json"}
 	var files []string
 	for _, n := range base {
@@ -435,7 +492,7 @@ func syncMeta(root, token string, state *State) error {
 			changed = true
 		}
 	}
-	if !changed {
+	if !changed && !force {
 		return nil
 	}
 	meta := map[string]any{
