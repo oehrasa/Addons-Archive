@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -178,7 +179,12 @@ func apiOnce(token, method, url string, body any) (map[string]any, int, error) {
 		b, _ := json.Marshal(body)
 		r = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, url, r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, url, r)
+	if err != nil {
+		return nil, 0, err
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", "addon/1.0")
 	if body != nil {
@@ -235,7 +241,12 @@ func newVersion(token string, id int64) (map[string]any, error) {
 	return resp, nil
 }
 func fetchJSON(token, url string) (map[string]any, error) {
-	req, _ := http.NewRequest("GET", url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", "addon/1.0")
 	resp, err := core.HTTPClient.Do(req)
@@ -255,15 +266,45 @@ func publish(token string, id int64) error {
 	return err
 }
 
+var uploadBackoff = func(attempt int) time.Duration { return time.Duration(5*(1<<attempt)) * time.Second }
+
 func uploadFile(token, filesURL, name, path string) error {
+	st, _ := os.Stat(path)
+	size := int64(0)
+	if st != nil {
+		size = st.Size()
+	}
+	fmt.Printf("uploading %s (%d bytes)\n", name, size)
+	var last error
 	for attempt := 0; attempt < 5; attempt++ {
 		err := uploadOnce(token, filesURL, name, path)
 		if err == nil {
 			return nil
 		}
-		time.Sleep(time.Duration(5*(1<<attempt)) * time.Second)
+		last = err
+		fmt.Fprintf(os.Stderr, "upload attempt %d/5 %s: %v\n", attempt+1, name, err)
+		if !shouldRetryUpload(err) {
+			return fmt.Errorf("upload %s: %w", name, err)
+		}
+		time.Sleep(uploadBackoff(attempt))
 	}
-	return fmt.Errorf("upload failed: %s", name)
+	return fmt.Errorf("upload %s failed after 5 attempts: %w", name, last)
+}
+
+func shouldRetryUpload(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	// http status coded in our errors as "http 503: ..."
+	if strings.Contains(msg, "http 429") || strings.Contains(msg, "http 5") {
+		return true
+	}
+	// network/transport errors have no "http " prefix
+	if !strings.Contains(msg, "http ") {
+		return true
+	}
+	return false
 }
 func uploadOnce(token, filesURL, name, path string) error {
 	f, err := os.Open(path)
@@ -289,7 +330,13 @@ func uploadOnce(token, filesURL, name, path string) error {
 		}
 		_ = pw.CloseWithError(w.Close())
 	}()
-	req, _ := http.NewRequest("POST", filesURL, pr)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", filesURL, pr)
+	if err != nil {
+		_ = pr.Close()
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	resp, err := core.HTTPClient.Do(req)
