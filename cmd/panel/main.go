@@ -47,7 +47,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", 403)
 			return
 		}
-		startRun()
+		startRun(h.root)
 		http.Redirect(w, r, "/?msg="+url.QueryEscape("Run started"), 303)
 	case r.Method == "POST" && r.URL.Path == "/restore":
 		if !sameOrigin(r) {
@@ -82,15 +82,12 @@ func validFamily(f string) bool {
 	return true
 }
 
-func startRun() {
-	here, _ := os.Executable()
-	_ = here
-	// prefer run.sh if present, else archive go binary; simple: run archive binary
+func startRun(root string) {
 	logf, _ := os.OpenFile("archive.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if logf == nil {
 		return
 	}
-	cmd := exec.Command("bash", "-c", "./run.sh")
+	cmd := exec.Command("./archive", root)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.Start()
@@ -100,16 +97,12 @@ func startRestore(root, family string) {
 	if logf == nil {
 		return
 	}
-	self, _ := os.Executable()
-	cmd := exec.Command(self, "-restore", family) // not used; fall back to restore binary
-	_ = cmd
-	// use restore binary next to panel or in PATH
-	c := exec.Command("sh", "-c", "DATA_ROOT="+shellQuote(root)+" ./restore-go "+shellQuote(family)+" || DATA_ROOT="+shellQuote(root)+" python3 restore_family.py "+shellQuote(family))
-	c.Stdout = logf
-	c.Stderr = logf
-	c.Start()
+	cmd := exec.Command("./restore", family)
+	cmd.Env = append(os.Environ(), "DATA_ROOT="+root)
+	cmd.Stdout = logf
+	cmd.Stderr = logf
+	cmd.Start()
 }
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
 type row struct{ a, b, c, d, e string }
 

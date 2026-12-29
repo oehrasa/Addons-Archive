@@ -17,23 +17,30 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-go@v6
         with:
-          python-version: "3.12"
+          go-version-file: go.mod
+
+      - name: Build
+        run: |
+          go build -o archive ./cmd/archive
+          go build -o zenodo-sync ./cmd/zenodo-sync
+          go build -o restore-all ./cmd/restore-all
+          go build -o restore ./cmd/restore
 
       - name: Restore archive state from Zenodo
         env:
           DATA_ROOT: data
-        run: python3 restore_all.py
+        run: ./restore-all
 
-      - name: Archive (uses PAT for API rate limit headroom)
+      - name: Archive
         env:
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}
           DATA_ROOT: data
-        run: python3 archive.py data
+        run: ./archive data
 
       - name: Upload to Zenodo
         env:
           DATA_ROOT: data
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
-        run: python3 zenodo_archive.py
+        run: ./zenodo-sync
