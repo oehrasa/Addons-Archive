@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"addons-archive/internal/core"
 	_ "modernc.org/sqlite"
@@ -63,7 +65,14 @@ func run(root, family string) error {
 	}
 	destDir := filepath.Join(root, "families")
 	os.MkdirAll(destDir, 0o755)
-	resp, err := core.HTTPClient.Get(url)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", core.UserAgent)
+	resp, err := core.UploadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}

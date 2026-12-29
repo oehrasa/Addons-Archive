@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	"addons-archive/internal/core"
 )
@@ -30,15 +32,35 @@ func fetchJSON(u string) (map[string]any, error) {
 	return v, core.DoJSON(req, &v)
 }
 func download(u, dest string) error {
-	req, _ := http.NewRequest("GET", u, nil)
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*5) * time.Second)
+		}
+		last = downloadOnce(u, dest)
+		if last == nil {
+			return nil
+		}
+	}
+	return last
+}
+
+func downloadOnce(u, dest string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("User-Agent", core.UserAgent)
-	resp, err := core.HTTPClient.Do(req)
+	resp, err := core.UploadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("http %d", resp.StatusCode)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("http %d: %s", resp.StatusCode, string(b))
 	}
 	f, err := os.Create(dest)
 	if err != nil {
@@ -46,9 +68,14 @@ func download(u, dest string) error {
 	}
 	if _, err := io.Copy(f, resp.Body); err != nil {
 		f.Close()
+		os.Remove(dest)
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		os.Remove(dest)
+		return err
+	}
+	return nil
 }
 func findRecord(title string) (map[string]any, error) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
