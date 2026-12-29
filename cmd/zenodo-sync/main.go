@@ -65,6 +65,21 @@ func run(root, token string) error {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
+	shardTotal := 1
+	shardIndex := 0
+	if v := os.Getenv("SHARD_TOTAL"); v != "" {
+		fmt.Sscanf(v, "%d", &shardTotal)
+	}
+	if v := os.Getenv("SHARD_INDEX"); v != "" {
+		fmt.Sscanf(v, "%d", &shardIndex)
+	}
+	if shardTotal < 1 {
+		shardTotal = 1
+	}
+	if shardIndex < 0 || shardIndex >= shardTotal {
+		return fmt.Errorf("invalid shard %d/%d", shardIndex, shardTotal)
+	}
+
 	// build work list
 	type work struct{ fam, title, sig string }
 	var todo []work
@@ -86,7 +101,18 @@ func run(root, token string) error {
 		}
 		todo = append(todo, work{fam: fam, title: title, sig: sig})
 	}
-	fmt.Printf("%d families to publish (%d total)\n", len(todo), len(entries))
+	if shardTotal > 1 {
+		var filtered []work
+		for i, w := range todo {
+			if i%shardTotal == shardIndex {
+				filtered = append(filtered, w)
+			}
+		}
+		fmt.Printf("shard %d/%d: %d families to publish (%d total pending, %d total)\n", shardIndex, shardTotal, len(filtered), len(todo), len(entries))
+		todo = filtered
+	} else {
+		fmt.Printf("%d families to publish (%d total)\n", len(todo), len(entries))
+	}
 
 	done := 0
 	for _, w := range todo {
