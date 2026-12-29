@@ -312,36 +312,40 @@ func uploadOnce(token, filesURL, name, path string) error {
 		return err
 	}
 	defer f.Close()
-	pr, pw := io.Pipe()
-	w := multipart.NewWriter(pw)
-	go func() {
-		part, err := w.CreateFormFile("file", filepath.Base(path))
-		if err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if _, err := io.Copy(part, f); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if err := w.WriteField("name", name); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		_ = pw.CloseWithError(w.Close())
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", filesURL, pr)
+	stat, err := f.Stat()
 	if err != nil {
-		_ = pr.Close()
 		return err
 	}
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	if _, err := w.CreateFormFile("file", filepath.Base(path)); err != nil {
+		return err
+	}
+	head := append([]byte{}, buf.Bytes()...)
+	buf.Reset()
+	if err := w.WriteField("name", name); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	tail := buf.Bytes()
+
+	body := io.MultiReader(bytes.NewReader(head), f, bytes.NewReader(tail))
+	contentLen := int64(len(head)) + stat.Size() + int64(len(tail))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", filesURL, body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = contentLen
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	resp, err := core.HTTPClient.Do(req)
 	if err != nil {
-		_ = pr.Close()
 		return err
 	}
 	defer resp.Body.Close()
@@ -351,6 +355,7 @@ func uploadOnce(token, filesURL, name, path string) error {
 	}
 	return nil
 }
+
 func deleteFile(token, bucket, name string) {
 	req, _ := http.NewRequest("DELETE", bucket+"/"+name, nil)
 	req.Header.Set("Authorization", "Bearer "+token)

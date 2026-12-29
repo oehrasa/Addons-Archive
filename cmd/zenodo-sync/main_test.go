@@ -88,3 +88,30 @@ func TestUploadFile_FailsAfterRetries(t *testing.T) {
 		t.Fatalf("expected attempt count and cause, got: %v", err)
 	}
 }
+
+func TestUploadFile_SendsContentLength(t *testing.T) {
+	defer fastBackoff()()
+	var gotLen int64 = -1
+	var gotName string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotLen = r.ContentLength
+		if err := r.ParseMultipartForm(10 << 20); err == nil {
+			gotName = r.FormValue("name")
+		}
+		w.WriteHeader(201)
+		w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+
+	p := filepath.Join(t.TempDir(), "f.tar.gz")
+	os.WriteFile(p, []byte("hello"), 0o644)
+	if err := uploadFile("tok", srv.URL, "f.tar.gz", p); err != nil {
+		t.Fatal(err)
+	}
+	if gotLen <= 0 {
+		t.Fatalf("expected content length > 0, got %d", gotLen)
+	}
+	if gotName != "f.tar.gz" {
+		t.Fatalf("expected name f.tar.gz, got %q", gotName)
+	}
+}
