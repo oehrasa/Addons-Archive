@@ -33,7 +33,7 @@ func TestUploadFile_RetriesThenSucceeds(t *testing.T) {
 
 	p := filepath.Join(t.TempDir(), "x.tar.gz")
 	os.WriteFile(p, []byte("hello"), 0o644)
-	if err := uploadFile("tok", srv.URL, srv.URL, "x.tar.gz", p); err != nil {
+	if err := uploadFile("tok", srv.URL, "x.tar.gz", p); err != nil {
 		t.Fatal(err)
 	}
 	if got := n.Load(); got != 3 {
@@ -53,7 +53,7 @@ func TestUploadFile_NoRetryOn400(t *testing.T) {
 
 	p := filepath.Join(t.TempDir(), "x.tar.gz")
 	os.WriteFile(p, []byte("hello"), 0o644)
-	err := uploadFile("tok", srv.URL, srv.URL, "x.tar.gz", p)
+	err := uploadFile("tok", srv.URL, "x.tar.gz", p)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -77,7 +77,7 @@ func TestUploadFile_FailsAfterRetries(t *testing.T) {
 
 	p := filepath.Join(t.TempDir(), "x.tar.gz")
 	os.WriteFile(p, []byte("hello"), 0o644)
-	err := uploadFile("tok", srv.URL, srv.URL, "x.tar.gz", p)
+	err := uploadFile("tok", srv.URL, "x.tar.gz", p)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -92,12 +92,11 @@ func TestUploadFile_FailsAfterRetries(t *testing.T) {
 func TestUploadFile_SendsContentLength(t *testing.T) {
 	defer fastBackoff()()
 	var gotLen int64 = -1
-	var gotName string
+	var gotMethod, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
 		gotLen = r.ContentLength
-		if err := r.ParseMultipartForm(10 << 20); err == nil {
-			gotName = r.FormValue("name")
-		}
 		w.WriteHeader(201)
 		w.Write([]byte("{}"))
 	}))
@@ -105,42 +104,13 @@ func TestUploadFile_SendsContentLength(t *testing.T) {
 
 	p := filepath.Join(t.TempDir(), "f.tar.gz")
 	os.WriteFile(p, []byte("hello"), 0o644)
-	if err := uploadFile("tok", srv.URL, srv.URL, "f.tar.gz", p); err != nil {
+	if err := uploadFile("tok", srv.URL, "f.tar.gz", p); err != nil {
 		t.Fatal(err)
 	}
-	if gotLen <= 0 {
-		t.Fatalf("expected content length > 0, got %d", gotLen)
+	if gotLen != 5 {
+		t.Fatalf("expected content length 5, got %d", gotLen)
 	}
-	if gotName != "f.tar.gz" {
-		t.Fatalf("expected name f.tar.gz, got %q", gotName)
-	}
-}
-
-func TestUploadFile_AlreadyExistsAfterTimeout(t *testing.T) {
-	defer fastBackoff()()
-	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "DELETE" {
-			w.WriteHeader(204)
-			return
-		}
-		n := posts.Add(1)
-		if n == 1 {
-			w.WriteHeader(400)
-			w.Write([]byte(`{"status":400,"message":"File with key f.tar.gz already exists."}`))
-			return
-		}
-		w.WriteHeader(201)
-		w.Write([]byte("{}"))
-	}))
-	defer srv.Close()
-
-	p := filepath.Join(t.TempDir(), "f.tar.gz")
-	os.WriteFile(p, []byte("hello"), 0o644)
-	if err := uploadFile("tok", srv.URL, srv.URL, "f.tar.gz", p); err != nil {
-		t.Fatal(err)
-	}
-	if posts.Load() != 2 {
-		t.Fatalf("expected 2 upload attempts, got %d", posts.Load())
+	if gotMethod != "PUT" || gotPath != "/f.tar.gz" {
+		t.Fatalf("expected PUT /f.tar.gz, got %s %s", gotMethod, gotPath)
 	}
 }

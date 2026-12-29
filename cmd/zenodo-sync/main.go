@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"os/exec"
@@ -268,7 +267,7 @@ func publish(token string, id int64) error {
 
 var uploadBackoff = func(attempt int) time.Duration { return time.Duration(5*(1<<attempt)) * time.Second }
 
-func uploadFile(token, filesURL, bucket, name, path string) error {
+func uploadFile(token, bucket, name, path string) error {
 	st, _ := os.Stat(path)
 	size := int64(0)
 	if st != nil {
@@ -277,7 +276,7 @@ func uploadFile(token, filesURL, bucket, name, path string) error {
 	fmt.Printf("uploading %s (%d bytes)\n", name, size)
 	var last error
 	for attempt := 0; attempt < 5; attempt++ {
-		err := uploadOnce(token, filesURL, name, path)
+		err := uploadOnce(token, bucket, name, path)
 		if err == nil {
 			return nil
 		}
@@ -315,7 +314,7 @@ func shouldRetryUpload(err error) bool {
 	return false
 }
 
-func uploadOnce(token, filesURL, name, path string) error {
+func uploadOnce(token, bucket, name, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -325,35 +324,16 @@ func uploadOnce(token, filesURL, name, path string) error {
 	if err != nil {
 		return err
 	}
-
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	if _, err := w.CreateFormFile("file", filepath.Base(path)); err != nil {
-		return err
-	}
-	head := append([]byte{}, buf.Bytes()...)
-	buf.Reset()
-	if err := w.WriteField("name", name); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	tail := buf.Bytes()
-
-	body := io.MultiReader(bytes.NewReader(head), f, bytes.NewReader(tail))
-	contentLen := int64(len(head)) + stat.Size() + int64(len(tail))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", filesURL, body)
+	req, err := http.NewRequestWithContext(ctx, "PUT", bucket+"/"+name, f)
 	if err != nil {
 		return err
 	}
-	req.ContentLength = contentLen
+	req.ContentLength = stat.Size()
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := core.HTTPClient.Do(req)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := core.UploadHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -416,7 +396,6 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	id := int64(info["id"].(float64))
 	links := info["links"].(map[string]any)
 	bucket := links["bucket"].(string)
-	filesURL := links["files"].(string)
 
 	tmp, err := tarFamily(filepath.Join(root, "families"), family)
 	if err != nil {
@@ -424,7 +403,7 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	}
 	defer os.Remove(tmp)
 	deleteFile(token, bucket, family+".tar.gz")
-	if err := uploadFile(token, filesURL, bucket, family+".tar.gz", tmp); err != nil {
+	if err := uploadFile(token, bucket, family+".tar.gz", tmp); err != nil {
 		return err
 	}
 	if err := setMetadata(token, id, meta); err != nil {
@@ -485,7 +464,6 @@ func syncMeta(root, token string, state *State) error {
 	id := int64(info["id"].(float64))
 	links := info["links"].(map[string]any)
 	bucket := links["bucket"].(string)
-	filesURL := links["files"].(string)
 	// save state with meta id before uploading
 	state.Meta = &id
 	state.MetaFiles["zenodo-state.json"] = "pending"
@@ -493,7 +471,7 @@ func syncMeta(root, token string, state *State) error {
 	files = append(files, "zenodo-state.json")
 	for _, n := range files {
 		deleteFile(token, bucket, n)
-		if err := uploadFile(token, filesURL, bucket, n, filepath.Join(root, n)); err != nil {
+		if err := uploadFile(token, bucket, n, filepath.Join(root, n)); err != nil {
 			return err
 		}
 		h, _ := fileSHA(filepath.Join(root, n))
