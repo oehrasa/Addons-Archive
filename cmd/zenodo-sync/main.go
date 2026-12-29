@@ -190,7 +190,7 @@ func apiOnce(token, method, url string, body any) (map[string]any, int, error) {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := core.HTTPClient.Do(req)
+	resp, err := core.UploadHTTPClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -268,7 +268,7 @@ func publish(token string, id int64) error {
 
 var uploadBackoff = func(attempt int) time.Duration { return time.Duration(5*(1<<attempt)) * time.Second }
 
-func uploadFile(token, filesURL, name, path string) error {
+func uploadFile(token, filesURL, bucket, name, path string) error {
 	st, _ := os.Stat(path)
 	size := int64(0)
 	if st != nil {
@@ -283,6 +283,12 @@ func uploadFile(token, filesURL, name, path string) error {
 		}
 		last = err
 		fmt.Fprintf(os.Stderr, "upload attempt %d/5 %s: %v\n", attempt+1, name, err)
+		// server may have accepted file even if client timed out
+		if isAlreadyExists(err) {
+			deleteFile(token, bucket, name)
+			time.Sleep(uploadBackoff(attempt))
+			continue
+		}
 		if !shouldRetryUpload(err) {
 			return fmt.Errorf("upload %s: %w", name, err)
 		}
@@ -291,21 +297,24 @@ func uploadFile(token, filesURL, name, path string) error {
 	return fmt.Errorf("upload %s failed after 5 attempts: %w", name, last)
 }
 
+func isAlreadyExists(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "already exists")
+}
+
 func shouldRetryUpload(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
-	// http status coded in our errors as "http 503: ..."
 	if strings.Contains(msg, "http 429") || strings.Contains(msg, "http 5") {
 		return true
 	}
-	// network/transport errors have no "http " prefix
 	if !strings.Contains(msg, "http ") {
 		return true
 	}
 	return false
 }
+
 func uploadOnce(token, filesURL, name, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -415,7 +424,7 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	}
 	defer os.Remove(tmp)
 	deleteFile(token, bucket, family+".tar.gz")
-	if err := uploadFile(token, filesURL, family+".tar.gz", tmp); err != nil {
+	if err := uploadFile(token, filesURL, bucket, family+".tar.gz", tmp); err != nil {
 		return err
 	}
 	if err := setMetadata(token, id, meta); err != nil {
@@ -484,7 +493,7 @@ func syncMeta(root, token string, state *State) error {
 	files = append(files, "zenodo-state.json")
 	for _, n := range files {
 		deleteFile(token, bucket, n)
-		if err := uploadFile(token, filesURL, n, filepath.Join(root, n)); err != nil {
+		if err := uploadFile(token, filesURL, bucket, n, filepath.Join(root, n)); err != nil {
 			return err
 		}
 		h, _ := fileSHA(filepath.Join(root, n))

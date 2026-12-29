@@ -32,6 +32,7 @@ const (
 )
 
 var HTTPClient = &http.Client{Timeout: 60 * time.Second}
+var UploadHTTPClient = &http.Client{} // no client timeout; uploads use request context
 
 func Token() string { return os.Getenv("GITHUB_TOKEN") }
 
