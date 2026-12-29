@@ -59,6 +59,7 @@ type job struct {
 }
 
 func run(root string, limit int) error {
+	root, _ = filepath.Abs(root)
 	families := filepath.Join(root, "families")
 	if err := os.MkdirAll(families, 0o755); err != nil {
 		return err
@@ -239,6 +240,7 @@ func addNew(db *sql.DB, families, url string, rid int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	tmp, _ = filepath.Abs(tmp)
 	defer os.RemoveAll(tmp)
 	if _, err := core.Git("", nil, "clone", "--quiet", "--bare", url, tmp); err != nil {
 		return "", err
