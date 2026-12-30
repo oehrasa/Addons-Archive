@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -56,6 +58,114 @@ type job struct {
 	full   string
 	url    string
 	family string // empty means addNew
+	meta   core.SidecarMeta
+}
+
+func migrate(db *sql.DB) error {
+	cols := []struct{ name, def string }{
+		{"license", "TEXT"},
+		{"license_name", "TEXT"},
+		{"description", "TEXT"},
+		{"authors_json", "TEXT"},
+		{"mc_version", "TEXT"},
+		{"features_json", "TEXT"},
+		{"readme_fetched_at", "TEXT"},
+	}
+	have := map[string]bool{}
+	rows, err := db.Query(`PRAGMA table_info(repos)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	for _, c := range cols {
+		if !have[c.name] {
+			if _, err := db.Exec(`ALTER TABLE repos ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func metaFromInfo(name string, info map[string]any) core.SidecarMeta {
+	full, _ := info["full_name"].(string)
+	if full == "" {
+		full = name
+	}
+	rid, _ := info["id"].(float64)
+	desc, _ := info["description"].(string)
+	url, _ := info["html_url"].(string)
+	if url == "" {
+		url = "https://github.com/" + full
+	}
+	spdx, licName := "", ""
+	if lic, ok := info["license"].(map[string]any); ok && lic != nil {
+		spdx, _ = lic["spdx_id"].(string)
+		licName, _ = lic["name"].(string)
+	}
+	return core.SidecarMeta{
+		RepoID:      int64(rid),
+		Name:        full,
+		URL:         url,
+		LicenseSPDX: spdx,
+		LicenseName: licName,
+		Description: desc,
+	}
+}
+
+func syncSidecar(root string, meta core.SidecarMeta) error {
+	dir, err := core.SidecarDir(root, meta.Name)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	metaPath := core.SidecarMetaPath(root, meta.Name)
+	readmePath := core.SidecarReadmePath(root, meta.Name)
+	old, oldErr := core.ReadSidecarMeta(metaPath)
+	metaChanged := oldErr != nil || !core.SidecarMetaEqual(old, meta)
+	readmeMissing := false
+	if _, err := os.Stat(readmePath); err != nil {
+		readmeMissing = true
+	}
+	if !metaChanged && !readmeMissing {
+		return nil
+	}
+	fetched := false
+	if readmeMissing || metaChanged {
+		data, rerr := core.FetchReadme(meta.Name)
+		if rerr == nil {
+			if err := os.WriteFile(readmePath, data, 0o644); err != nil {
+				return err
+			}
+			fetched = true
+		} else if errors.Is(rerr, core.ErrNoReadme) {
+			if err := os.WriteFile(readmePath, []byte{}, 0o644); err != nil {
+				return err
+			}
+			fetched = true
+		} else {
+			fmt.Printf("readme failed %s: %v\n", meta.Name, rerr)
+		}
+	}
+	if metaChanged || fetched {
+		meta.FetchedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := core.WriteSidecarMeta(metaPath, meta); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func run(root string, limit int) error {
@@ -73,14 +183,18 @@ func run(root string, limit int) error {
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
+	if err := migrate(db); err != nil {
+		return err
+	}
 
-	catalog, err := core.ReadCatalog()
+	catalog, err := core.ReadCatalogEntries()
 	if err != nil {
 		return err
 	}
 	if limit > 0 && limit < len(catalog) {
 		catalog = catalog[:limit]
 	}
+	catalogByRepo := core.CatalogByRepo(catalog)
 
 	known := map[string]int64{}
 	rows, err := db.Query(`SELECT name, id FROM repos WHERE reason IS NOT ?`, core.Reused)
@@ -103,8 +217,9 @@ func run(root string, limit int) error {
 			seen[n] = true
 		}
 	}
-	for _, n := range catalog {
-		if !seen[n] {
+	for _, e := range catalog {
+		n := e.RepoFullName()
+		if n != "" && !seen[n] {
 			names = append(names, n)
 			seen[n] = true
 		}
@@ -148,7 +263,13 @@ func run(root string, limit int) error {
 		var family sql.NullString
 		db.QueryRow(`SELECT family FROM repos WHERE id=?`, rid).Scan(&family)
 		url := info["clone_url"].(string)
-		jobs = append(jobs, job{rid: rid, full: full, url: url, family: family.String})
+		meta := metaFromInfo(full, info)
+		entries := catalogByRepo[strings.ToLower(full)]
+		if strings.ToLower(name) != strings.ToLower(full) {
+			entries = append(entries, catalogByRepo[strings.ToLower(name)]...)
+		}
+		meta = core.MergeCatalogMeta(meta, entries)
+		jobs = append(jobs, job{rid: rid, full: full, url: url, family: family.String, meta: meta})
 	}
 
 	// phase 2: fetch/clone in parallel (bounded)
@@ -177,20 +298,35 @@ func run(root string, limit int) error {
 			} else {
 				fam, ferr = addNew(db, families, j.url, j.rid, &mu, &fl)
 			}
+			meta := j.meta
+			if fam != "" {
+				meta.Family = core.FamilyKey(fam)
+			}
+			authorsJSON, _ := json.Marshal(meta.Authors)
+			featuresJSON, _ := json.Marshal(meta.Features)
 			mu.Lock()
 			if ferr != nil {
 				gitFailures = append(gitFailures, j.full)
 				fmt.Printf("git failed %s: %s\n", j.full, ferr)
 			} else if fam != "" {
-				db.Exec(`UPDATE repos SET family=?, last_ok=? WHERE id=?`, fam, core.Today(), j.rid)
+				db.Exec(`UPDATE repos SET family=?, last_ok=?, fails=0, last_fail=NULL, reason=NULL WHERE id=?`, fam, core.Today(), j.rid)
 				fmt.Printf("ok %s\n", j.full)
 			}
+			if fam != "" {
+				db.Exec(`UPDATE repos SET license=?, license_name=?, description=?, authors_json=?, mc_version=?, features_json=?, readme_fetched_at=? WHERE id=?`,
+					meta.LicenseSPDX, meta.LicenseName, meta.Description, string(authorsJSON), meta.MCVersion, string(featuresJSON), time.Now().UTC().Format(time.RFC3339), j.rid)
+			}
 			mu.Unlock()
+			if fam != "" {
+				if serr := syncSidecar(root, meta); serr != nil {
+					fmt.Printf("sidecar failed %s: %v\n", j.full, serr)
+				}
+			}
 		}()
 	}
 	wg.Wait()
 
-	report(db, filepath.Join(root, "missing.md"))
+	report(db, filepath.Join(root, "missing.md"), gitFailures)
 	saveRun(db, gitFailures)
 	return nil
 }
@@ -222,8 +358,22 @@ func pin(repoDir string, rid int64) error {
 	return err
 }
 
+func ensureBareRepo(repoDir string) error {
+	if st, err := os.Stat(repoDir); err == nil && st.IsDir() {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		return err
+	}
+	_, err := core.Git("", nil, "init", "--quiet", "--bare", repoDir)
+	return err
+}
+
 func fetch(families, family, url string, rid int64) error {
 	repoDir := filepath.Join(families, family+".git")
+	if err := ensureBareRepo(repoDir); err != nil {
+		return err
+	}
 	if err := pin(repoDir, rid); err != nil {
 		return err
 	}
@@ -293,7 +443,7 @@ func fail(db *sql.DB, rid int64, reason string) {
 	db.Exec(`UPDATE repos SET fails=fails+1, last_fail=?, reason=? WHERE id=? AND last_fail IS NOT ?`, today, reason, rid, today)
 }
 
-func report(db *sql.DB, path string) {
+func report(db *sql.DB, path string, gitFailures []string) {
 	rows, err := db.Query(`SELECT name, reason, last_ok, family, id FROM repos WHERE fails>=? ORDER BY name`, core.MissingAfter)
 	if err != nil {
 		return
@@ -317,6 +467,13 @@ func report(db *sql.DB, path string) {
 			f = f[:12]
 		}
 		lines = append(lines, fmt.Sprintf("| %s | %s | %s | %s | %d |", name, reason, lo, f, id))
+	}
+	if len(gitFailures) > 0 {
+		lines = append(lines, "", fmt.Sprintf("## Git failures (last run: %d)", len(gitFailures)), "", "| Repo |", "|---|")
+		for _, name := range gitFailures {
+			name = strings.ReplaceAll(strings.ReplaceAll(name, "|", "/"), "\n", " ")
+			lines = append(lines, "| "+name+" |")
+		}
 	}
 	os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 }

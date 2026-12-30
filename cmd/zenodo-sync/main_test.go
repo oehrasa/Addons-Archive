@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"addons-archive/internal/core"
 )
 
 func fastBackoff() func() {
@@ -86,6 +88,64 @@ func TestUploadFile_FailsAfterRetries(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "after 5 attempts") || !strings.Contains(err.Error(), "http 503") {
 		t.Fatalf("expected attempt count and cause, got: %v", err)
+	}
+}
+
+func TestFamilySignatureIncludesSidecars(t *testing.T) {
+	root := t.TempDir()
+	fam := "abc.git"
+	dir := filepath.Join(root, "families", fam)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.Git("", nil, "init", "--quiet", "--bare", dir); err != nil {
+		t.Fatal(err)
+	}
+	sc := core.SidecarMeta{RepoID: 1, Name: "a/b", Family: "abc", LicenseSPDX: "MIT", FetchedAt: "t"}
+	if err := core.WriteSidecarMeta(core.SidecarMetaPath(root, "a/b"), sc); err != nil {
+		t.Fatal(err)
+	}
+	readme := core.SidecarReadmePath(root, "a/b")
+	if err := os.MkdirAll(filepath.Dir(readme), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(readme, []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig1, err := familySignature(root, dir, []core.SidecarMeta{sc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(readme, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig2, err := familySignature(root, dir, []core.SidecarMeta{sc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig1 == sig2 {
+		t.Fatal("expected signature to change with sidecar README")
+	}
+}
+
+func TestPublishFamilyRefusesHeldWithoutNetwork(t *testing.T) {
+	state := &State{Families: map[string]int64{}, FamilySigs: map[string]string{}}
+	err := publishFamily(t.TempDir(), "tok", state, "fam", "title", "sig", []core.SidecarMeta{
+		{Name: "a/b", LicenseSPDX: "NOASSERTION"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "refusing to publish held family") {
+		t.Fatalf("expected held refusal, got %v", err)
+	}
+}
+
+func TestFamilyDescriptionSummary(t *testing.T) {
+	desc := familyDescription("fam", []core.SidecarMeta{
+		{Name: "a/b", URL: "https://github.com/a/b", LicenseSPDX: "MIT"},
+	})
+	for _, want := range []string{"fam", "a/b", "https://github.com/a/b", "MIT", "preservation"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("description missing %q: %s", want, desc)
+		}
 	}
 }
 

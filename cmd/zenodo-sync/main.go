@@ -58,6 +58,10 @@ func run(root, token string) error {
 		state.MetaFiles = map[string]string{}
 	}
 	names := loadFamilyNames(filepath.Join(root, "archive.db"))
+	allSidecars, err := core.LoadSidecars(root)
+	if err != nil {
+		return err
+	}
 	familiesDir := filepath.Join(root, "families")
 	entries, err := os.ReadDir(familiesDir)
 	if err != nil {
@@ -81,25 +85,42 @@ func run(root, token string) error {
 	}
 
 	// build work list
-	type work struct{ fam, title, sig string }
+	type work struct {
+		fam      string
+		title    string
+		sig      string
+		sidecars []core.SidecarMeta
+	}
 	var todo []work
+	heldCount := 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		fam := e.Name()
-		sig, err := familySignature(filepath.Join(familiesDir, fam))
+		title := names[fam]
+		if title == "" {
+			title = fam
+		}
+		sidecars := allSidecars[core.FamilyKey(fam)]
+		if eligible, reason := core.FamilyPublishEligible(sidecars); !eligible {
+			heldCount++
+			if heldCount <= 10 {
+				fmt.Printf("held %s: %s\n", title, reason)
+			}
+			continue
+		}
+		sig, err := familySignature(root, filepath.Join(familiesDir, fam), sidecars)
 		if err != nil {
 			return err
 		}
 		if id, ok := state.Families[fam]; ok && state.FamilySigs[fam] == sig && id != 0 {
 			continue
 		}
-		title := names[fam]
-		if title == "" {
-			title = fam
-		}
-		todo = append(todo, work{fam: fam, title: title, sig: sig})
+		todo = append(todo, work{fam: fam, title: title, sig: sig, sidecars: sidecars})
+	}
+	if heldCount > 0 {
+		fmt.Printf("%d families held (not published to Zenodo)\n", heldCount)
 	}
 	if shardTotal > 1 {
 		var filtered []work
@@ -117,7 +138,7 @@ func run(root, token string) error {
 	done := 0
 	for _, w := range todo {
 		fmt.Printf("[%d/%d] %s\n", done+1, len(todo), w.title)
-		if err := publishFamily(root, token, &state, w.fam, w.title, w.sig); err != nil {
+		if err := publishFamily(root, token, &state, w.fam, w.title, w.sig, w.sidecars); err != nil {
 			return err
 		}
 		saveState(statePath, state)
@@ -162,13 +183,25 @@ func saveState(path string, s State) {
 	os.WriteFile(path, b, 0o644)
 }
 
-func familySignature(dir string) (string, error) {
+func familySignature(root, dir string, sidecars []core.SidecarMeta) (string, error) {
 	out, err := core.Git(dir, nil, "for-each-ref", "--format=%(refname) %(objectname)")
 	if err != nil {
 		return "", err
 	}
-	h := sha256.Sum256([]byte(out))
-	return fmt.Sprintf("%x", h[:]), nil
+	h := sha256.New()
+	h.Write([]byte(out))
+	sorted := append([]core.SidecarMeta(nil), sidecars...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	for _, sc := range sorted {
+		fmt.Fprintf(h, "\nsidecar:%s\n", sc.Name)
+		if b, err := os.ReadFile(core.SidecarMetaPath(root, sc.Name)); err == nil {
+			h.Write(b)
+		}
+		if b, err := os.ReadFile(core.SidecarReadmePath(root, sc.Name)); err == nil {
+			h.Write(b)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 func fileSHA(p string) (string, error) {
 	b, err := os.ReadFile(p)
@@ -516,11 +549,63 @@ func tarFamily(familiesDir, family string) (string, error) {
 	return tmp.Name(), nil
 }
 
-func publishFamily(root, token string, state *State, family, title, sig string) error {
+func familyDescription(family string, sidecars []core.SidecarMeta) string {
+	lines := []string{
+		"Family bare repo for addon family " + family,
+		"",
+		fmt.Sprintf("Repositories archived: %d", len(sidecars)),
+	}
+	for _, sc := range sidecars {
+		lic := strings.TrimSpace(sc.LicenseSPDX)
+		if lic == "" {
+			lic = "unknown"
+		}
+		u := sc.URL
+		if u == "" {
+			u = "https://github.com/" + sc.Name
+		}
+		lines = append(lines, fmt.Sprintf("- %s (%s) — license: %s", sc.Name, u, lic))
+	}
+	lines = append(lines, "", "Third-party upstream repositories archived for preservation. See README/LICENSE files in the tarball/sidecars and repos.json manifest.")
+	return strings.Join(lines, "\n")
+}
+
+func uploadBytes(token, bucket, name string, data []byte) error {
+	tmp, err := os.CreateTemp("", "upload-*")
+	if err != nil {
+		return err
+	}
+	nameTmp := tmp.Name()
+	defer os.Remove(nameTmp)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return uploadFile(token, bucket, name, nameTmp)
+}
+
+func deleteExistingFiles(token, bucket string, info map[string]any) {
+	files, _ := info["files"].([]any)
+	for _, f := range files {
+		m, _ := f.(map[string]any)
+		key, _ := m["key"].(string)
+		if key != "" {
+			deleteFile(token, bucket, key)
+		}
+	}
+}
+
+func publishFamily(root, token string, state *State, family, title, sig string, sidecars []core.SidecarMeta) error {
+	if eligible, reason := core.FamilyPublishEligible(sidecars); !eligible {
+		return fmt.Errorf("refusing to publish held family %s: %s", family, reason)
+	}
 	meta := map[string]any{
 		"upload_type": "dataset", "title": title, "version": core.Today(),
 		"access_right": "open", "creators": []map[string]any{{"name": "addon-archive"}},
-		"description": "Family bare repo for addon family " + family,
+		"description": familyDescription(family, sidecars),
 	}
 	var info map[string]any
 	var err error
@@ -551,7 +636,11 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	}
 	id = int64(info["id"].(float64))
 	links := info["links"].(map[string]any)
-	bucket := links["bucket"].(string)
+	bucket, _ := links["bucket"].(string)
+	if bucket == "" {
+		return fmt.Errorf("deposition %d has no bucket", id)
+	}
+	deleteExistingFiles(token, bucket, info)
 
 	tmp, err := tarFamily(filepath.Join(root, "families"), family)
 	if err != nil {
@@ -561,6 +650,32 @@ func publishFamily(root, token string, state *State, family, title, sig string) 
 	deleteFile(token, bucket, family+".tar.gz")
 	if err := uploadFile(token, bucket, family+".tar.gz", tmp); err != nil {
 		return err
+	}
+
+	manifest := core.BuildManifest(family, sidecars, time.Now().UTC())
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	manifestBytes = append(manifestBytes, '\n')
+	deleteFile(token, bucket, "repos.json")
+	if err := uploadBytes(token, bucket, "repos.json", manifestBytes); err != nil {
+		return err
+	}
+	for _, sc := range sidecars {
+		key, err := core.SidecarKey(sc.Name)
+		if err != nil {
+			continue
+		}
+		readmePath := core.SidecarReadmePath(root, sc.Name)
+		if _, err := os.Stat(readmePath); err != nil {
+			continue
+		}
+		fileName := "README." + key + ".md"
+		deleteFile(token, bucket, fileName)
+		if err := uploadFile(token, bucket, fileName, readmePath); err != nil {
+			return err
+		}
 	}
 	if err := setMetadata(token, id, meta); err != nil {
 		return err
@@ -625,7 +740,6 @@ func syncMeta(root, token string, state *State, force bool) error {
 	id := int64(info["id"].(float64))
 	links := info["links"].(map[string]any)
 	bucket, _ := links["bucket"].(string)
-	fmt.Fprintf(os.Stderr, "meta sync: dep=%d state=%v bucket=%s\n", id, info["state"], bucket)
 	// save state with meta id before uploading
 	state.Meta = &id
 	state.MetaFiles["zenodo-state.json"] = "pending"

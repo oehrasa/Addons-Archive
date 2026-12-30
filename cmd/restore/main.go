@@ -32,6 +32,63 @@ func main() {
 		os.Exit(1)
 	}
 }
+func downloadFile(u, dest string) error {
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*5) * time.Second)
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			cancel()
+			return err
+		}
+		req.Header.Set("User-Agent", core.UserAgent)
+		resp, err := core.UploadHTTPClient.Do(req)
+		if err != nil {
+			cancel()
+			last = err
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			cancel()
+			last = fmt.Errorf("http %d: %s", resp.StatusCode, string(b))
+			if resp.StatusCode == 404 {
+				return last
+			}
+			continue
+		}
+		f, err := os.Create(dest)
+		if err != nil {
+			resp.Body.Close()
+			cancel()
+			return err
+		}
+		_, copyErr := io.Copy(f, resp.Body)
+		resp.Body.Close()
+		cancel()
+		if copyErr != nil {
+			f.Close()
+			os.Remove(dest)
+			last = copyErr
+			continue
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(dest)
+			last = err
+			continue
+		}
+		return nil
+	}
+	return last
+}
+
 func run(root, family string) error {
 	if strings.Contains(family, "/") || strings.Contains(family, "\\") || family == "." || family == ".." {
 		return fmt.Errorf("invalid family name")
@@ -65,32 +122,20 @@ func run(root, family string) error {
 	}
 	destDir := filepath.Join(root, "families")
 	os.MkdirAll(destDir, 0o755)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", core.UserAgent)
-	resp, err := core.UploadHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("http %d", resp.StatusCode)
-	}
 	tmp, err := os.CreateTemp("", "restore-*.tar.gz")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
-		tmp.Close()
+	tmpName := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpName)
+	if err := downloadFile(url, tmpName); err != nil {
 		return err
 	}
-	tmp.Close()
-	return core.SafeExtract(tmp.Name(), destDir)
+	if err := core.RestoreSidecarsFromRecord(root, family, files, downloadFile); err != nil {
+		fmt.Fprintf(os.Stderr, "sidecar restore failed %s: %v\n", family, err)
+	}
+	return core.SafeExtract(tmpName, destDir)
 }
 func findRecord(title string) (map[string]any, error) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))

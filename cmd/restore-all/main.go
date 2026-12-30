@@ -173,6 +173,9 @@ func run(root string) error {
 			return err
 		}
 		os.Remove(tmp.Name())
+		if err := core.RestoreSidecarsFromRecord(root, family, rf, download); err != nil {
+			fmt.Printf("sidecar restore failed %s: %v\n", family, err)
+		}
 		fmt.Println("restored " + family)
 	}
 	return nil

@@ -173,28 +173,6 @@ func strOr(v any, def string) string {
 
 func Today() string { return time.Now().UTC().Format("2006-01-02") }
 
-func ReadCatalog() ([]string, error) {
-	req, _ := http.NewRequest("GET", CatalogURL, nil)
-	resp, err := HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var items []map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&items); err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(items))
-	for _, it := range items {
-		repo, _ := it["repo"].(map[string]any)
-		id, _ := repo["id"].(string)
-		if id != "" {
-			out = append(out, id)
-		}
-	}
-	return out, nil
-}
-
 func SortedLines(s string) []string {
 	var out []string
 	for _, l := range strings.Fields(s) {
