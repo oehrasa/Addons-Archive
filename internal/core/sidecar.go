@@ -34,6 +34,7 @@ type SidecarMeta struct {
 	MCVersion   string       `json:"mc_version,omitempty"`
 	Features    FeatureNames `json:"features"`
 	AddonNames  []string     `json:"addon_names,omitempty"`
+	NoReadme    bool         `json:"no_readme,omitempty"`
 	FetchedAt   string       `json:"fetched_at"`
 }
 
@@ -310,6 +311,7 @@ type ManifestRepo struct {
 	MCVersion   string       `json:"mc_version,omitempty"`
 	Features    FeatureNames `json:"features"`
 	AddonNames  []string     `json:"addon_names,omitempty"`
+	NoReadme    bool         `json:"no_readme,omitempty"`
 	FetchedAt   string       `json:"fetched_at,omitempty"`
 }
 
@@ -344,6 +346,7 @@ func BuildManifest(family string, sidecars []SidecarMeta, generatedAt time.Time)
 			MCVersion:   sc.MCVersion,
 			Features:    sc.Features,
 			AddonNames:  sc.AddonNames,
+			NoReadme:    sc.NoReadme,
 			FetchedAt:   sc.FetchedAt,
 		})
 	}
@@ -410,6 +413,7 @@ func RestoreSidecarsFromRecord(root, family string, files map[string]string, dow
 			MCVersion:   r.MCVersion,
 			Features:    r.Features,
 			AddonNames:  r.AddonNames,
+			NoReadme:    r.NoReadme,
 			FetchedAt:   r.FetchedAt,
 		}
 		if err := WriteSidecarMeta(filepath.Join(dir, "meta.json"), meta); err != nil {

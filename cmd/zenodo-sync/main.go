@@ -668,7 +668,7 @@ func publishFamily(root, token string, state *State, family, title, sig string, 
 			continue
 		}
 		readmePath := core.SidecarReadmePath(root, sc.Name)
-		if _, err := os.Stat(readmePath); err != nil {
+		if st, err := os.Stat(readmePath); err != nil || st.Size() == 0 {
 			continue
 		}
 		fileName := "README." + key + ".md"

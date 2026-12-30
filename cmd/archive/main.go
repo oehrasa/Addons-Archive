@@ -135,25 +135,25 @@ func syncSidecar(root string, meta core.SidecarMeta) error {
 	readmePath := core.SidecarReadmePath(root, meta.Name)
 	old, oldErr := core.ReadSidecarMeta(metaPath)
 	metaChanged := oldErr != nil || !core.SidecarMetaEqual(old, meta)
-	readmeMissing := false
-	if _, err := os.Stat(readmePath); err != nil {
-		readmeMissing = true
+	readmeExists := false
+	if st, err := os.Stat(readmePath); err == nil && st.Size() > 0 {
+		readmeExists = true
 	}
-	if !metaChanged && !readmeMissing {
+	if !metaChanged && (readmeExists || (oldErr == nil && old.NoReadme)) {
 		return nil
 	}
 	fetched := false
-	if readmeMissing || metaChanged {
+	if !readmeExists || metaChanged {
 		data, rerr := core.FetchReadme(meta.Name)
-		if rerr == nil {
+		if rerr == nil && len(data) > 0 {
 			if err := os.WriteFile(readmePath, data, 0o644); err != nil {
 				return err
 			}
+			meta.NoReadme = false
 			fetched = true
-		} else if errors.Is(rerr, core.ErrNoReadme) {
-			if err := os.WriteFile(readmePath, []byte{}, 0o644); err != nil {
-				return err
-			}
+		} else if errors.Is(rerr, core.ErrNoReadme) || (rerr == nil && len(data) == 0) {
+			os.Remove(readmePath)
+			meta.NoReadme = true
 			fetched = true
 		} else {
 			fmt.Printf("readme failed %s: %v\n", meta.Name, rerr)
