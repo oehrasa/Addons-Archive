@@ -278,9 +278,7 @@ func newVersion(token string, id int64) (map[string]any, error) {
 	links, _ := resp["links"].(map[string]any)
 	if links != nil {
 		if draftURL, _ := links["latest_draft"].(string); draftURL != "" {
-			if _, ok := links["files"]; !ok {
-				return fetchJSON(token, draftURL)
-			}
+			return fetchJSON(token, draftURL)
 		}
 	}
 	return resp, nil
