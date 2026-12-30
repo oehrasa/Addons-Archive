@@ -584,7 +584,8 @@ func syncMeta(root, token string, state *State, force bool) error {
 	}
 	id := int64(info["id"].(float64))
 	links := info["links"].(map[string]any)
-	bucket := links["bucket"].(string)
+	bucket, _ := links["bucket"].(string)
+	fmt.Fprintf(os.Stderr, "meta sync: dep=%d state=%v bucket=%s\n", id, info["state"], bucket)
 	// save state with meta id before uploading
 	state.Meta = &id
 	state.MetaFiles["zenodo-state.json"] = "pending"
