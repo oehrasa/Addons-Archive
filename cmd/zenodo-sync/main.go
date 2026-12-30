@@ -282,10 +282,47 @@ func resolveDraft(token string, dep map[string]any) (map[string]any, error) {
 	if draftURL == "" {
 		return dep, nil
 	}
-	// Follow draft URL; if it lacks a deposit bucket, resolve via deposit API by ID.
+	// Prefer deposit API draft URL. InvenioRDM /api/records/.../draft lacks bucket.
+	if strings.Contains(draftURL, "/api/records/") {
+		// Try to resolve via deposit API using draft id from response.
+		if id := idFromURL(draftURL); id != 0 && !strings.HasSuffix(strings.TrimRight(draftURL, "/"), "draft") {
+			if d2, e2 := getDeposition(token, id); e2 == nil {
+				if st, _ := d2["state"].(string); st != "done" {
+					if dlinks, _ := d2["links"].(map[string]any); dlinks != nil {
+						if b, _ := dlinks["bucket"].(string); b != "" {
+							return d2, nil
+						}
+					}
+				}
+			}
+		}
+		// Fall back to following the draft URL but don't accept a done deposition.
+		draft, err := fetchJSON(token, draftURL)
+		if err != nil {
+			return nil, err
+		}
+		if st, _ := draft["state"].(string); st == "done" {
+			// stale/wrong draft object; can't use published bucket
+			return nil, fmt.Errorf("latest_draft resolved to published deposition")
+		}
+		if dlinks, _ := draft["links"].(map[string]any); dlinks != nil {
+			if b, _ := dlinks["bucket"].(string); b != "" {
+				return draft, nil
+			}
+		}
+		if idf, ok := draft["id"].(float64); ok && idf != 0 {
+			if d2, e2 := getDeposition(token, int64(idf)); e2 == nil {
+				if st, _ := d2["state"].(string); st != "done" {
+					return d2, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("draft missing bucket: %s", draftURL)
+	}
+
+	// Deposit API draft URL.
 	draft, err := fetchJSON(token, draftURL)
 	if err != nil {
-		// fallback: try to extract id from draftURL and fetch deposit
 		if id := idFromURL(draftURL); id != 0 {
 			if d2, e2 := getDeposition(token, id); e2 == nil {
 				return d2, nil
@@ -293,35 +330,33 @@ func resolveDraft(token string, dep map[string]any) (map[string]any, error) {
 		}
 		return nil, err
 	}
-	if dlinks, _ := draft["links"].(map[string]any); dlinks != nil {
-		if b, _ := dlinks["bucket"].(string); b != "" {
-			return draft, nil
-		}
-	}
-	// InvenioRDM draft object may not have bucket; resolve deposit by ID.
-	if idf, ok := draft["id"].(float64); ok && idf != 0 {
-		if d2, e2 := getDeposition(token, int64(idf)); e2 == nil {
-			return d2, nil
-		}
-	}
-	if id := idFromURL(draftURL); id != 0 {
-		if d2, e2 := getDeposition(token, id); e2 == nil {
-			return d2, nil
-		}
+	if st, _ := draft["state"].(string); st == "done" {
+		return nil, fmt.Errorf("latest_draft resolved to published deposition")
 	}
 	return draft, nil
 }
 
 func idFromURL(u string) int64 {
-	// extract trailing numeric id from URL
+	// extract numeric id from URL; handles /deposit/depositions/123 and /records/123/draft
 	u = strings.TrimRight(u, "/")
-	i := strings.LastIndexAny(u, "/")
-	if i < 0 || i+1 >= len(u) {
-		return 0
+	parts := strings.Split(u, "/")
+	// prefer the segment before "draft"
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] == "draft" && i > 0 {
+			var id int64
+			if _, err := fmt.Sscanf(parts[i-1], "%d", &id); err == nil && id != 0 {
+				return id
+			}
+		}
 	}
-	var id int64
-	fmt.Sscanf(u[i+1:], "%d", &id)
-	return id
+	// fallback: last numeric segment
+	for i := len(parts) - 1; i >= 0; i-- {
+		var id int64
+		if _, err := fmt.Sscanf(parts[i], "%d", &id); err == nil && id != 0 {
+			return id
+		}
+	}
+	return 0
 }
 func findRecordByTitle(title string) (int64, bool) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
@@ -575,6 +610,11 @@ func syncMeta(root, token string, state *State, force bool) error {
 		}
 		if dep["state"] == "done" {
 			info, err = newVersion(token, *state.Meta)
+			if err != nil {
+				// fallback: if draft resolution is broken, create a fresh meta deposition
+				fmt.Fprintf(os.Stderr, "meta newVersion failed (%v), creating fresh deposition\n", err)
+				info, err = createDeposition(token)
+			}
 		} else {
 			info = dep
 		}
