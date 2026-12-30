@@ -268,20 +268,60 @@ func newVersion(token string, id int64) (map[string]any, error) {
 		if e2 != nil {
 			return nil, err
 		}
-		if links, _ := dep["links"].(map[string]any); links != nil {
-			if draftURL, _ := links["latest_draft"].(string); draftURL != "" {
-				return fetchJSON(token, draftURL)
+		return resolveDraft(token, dep)
+	}
+	return resolveDraft(token, resp)
+}
+
+func resolveDraft(token string, dep map[string]any) (map[string]any, error) {
+	links, _ := dep["links"].(map[string]any)
+	if links == nil {
+		return dep, nil
+	}
+	draftURL, _ := links["latest_draft"].(string)
+	if draftURL == "" {
+		return dep, nil
+	}
+	// Follow draft URL; if it lacks a deposit bucket, resolve via deposit API by ID.
+	draft, err := fetchJSON(token, draftURL)
+	if err != nil {
+		// fallback: try to extract id from draftURL and fetch deposit
+		if id := idFromURL(draftURL); id != 0 {
+			if d2, e2 := getDeposition(token, id); e2 == nil {
+				return d2, nil
 			}
 		}
 		return nil, err
 	}
-	links, _ := resp["links"].(map[string]any)
-	if links != nil {
-		if draftURL, _ := links["latest_draft"].(string); draftURL != "" {
-			return fetchJSON(token, draftURL)
+	if dlinks, _ := draft["links"].(map[string]any); dlinks != nil {
+		if b, _ := dlinks["bucket"].(string); b != "" {
+			return draft, nil
 		}
 	}
-	return resp, nil
+	// InvenioRDM draft object may not have bucket; resolve deposit by ID.
+	if idf, ok := draft["id"].(float64); ok && idf != 0 {
+		if d2, e2 := getDeposition(token, int64(idf)); e2 == nil {
+			return d2, nil
+		}
+	}
+	if id := idFromURL(draftURL); id != 0 {
+		if d2, e2 := getDeposition(token, id); e2 == nil {
+			return d2, nil
+		}
+	}
+	return draft, nil
+}
+
+func idFromURL(u string) int64 {
+	// extract trailing numeric id from URL
+	u = strings.TrimRight(u, "/")
+	i := strings.LastIndexAny(u, "/")
+	if i < 0 || i+1 >= len(u) {
+		return 0
+	}
+	var id int64
+	fmt.Sscanf(u[i+1:], "%d", &id)
+	return id
 }
 func findRecordByTitle(title string) (int64, bool) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
