@@ -44,4 +44,14 @@ jobs:
         env:
           DATA_ROOT: data
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
-        run: ./zenodo-sync
+        run: |
+          # Retry transient Zenodo failures (429/5xx); state is checkpointed
+          # locally so a retry resumes instead of redoing finished families.
+          for attempt in 1 2 3 4; do
+            if ./zenodo-sync; then
+              exit 0
+            fi
+            echo "zenodo-sync attempt $attempt failed; retrying in 60s"
+            sleep 60
+          done
+          exit 1

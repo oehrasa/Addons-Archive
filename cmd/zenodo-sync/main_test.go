@@ -199,3 +199,116 @@ func TestShardIndexForStablePartition(t *testing.T) {
 		t.Fatal("no shards assigned")
 	}
 }
+
+func TestPruneHeldFamiliesDeletesRecord(t *testing.T) {
+	var fileDelete, recordDelete bool
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/deposit/depositions/42", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Write([]byte(`{"links":{"bucket":"` + srv.URL + `/bucket"},"files":[{"key":"fam.tar.gz"}]}`))
+	})
+	mux.HandleFunc("/bucket/fam.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		fileDelete = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/records/42", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		recordDelete = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	old := zenodoBaseURL
+	zenodoBaseURL = srv.URL
+	defer func() { zenodoBaseURL = old }()
+
+	state := State{
+		Families:   map[string]int64{"held.git": 42, "ok.git": 7},
+		FamilySigs: map[string]string{"held.git": "h", "ok.git": "o"},
+	}
+	allSidecars := map[string][]core.SidecarMeta{
+		// "held.git" has sidecars but non-allowlisted license -> not publish eligible
+		"held": {{RepoID: 2, Name: "x/y", Family: "held", LicenseSPDX: "ALL-RIGHTS-RESERVED"}},
+		"ok":   {{RepoID: 1, Name: "a/b", Family: "ok", LicenseSPDX: "MIT"}},
+	}
+	if err := pruneHeldFamilies("tok", &state, allSidecars); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := state.Families["held.git"]; ok {
+		t.Error("held.git should be pruned from state")
+	}
+	if _, ok := state.FamilySigs["held.git"]; ok {
+		t.Error("held.git sig should be pruned")
+	}
+	if _, ok := state.Families["ok.git"]; !ok {
+		t.Error("ok.git should remain in state")
+	}
+	if !fileDelete || !recordDelete {
+		t.Error("expected file and record deletion calls")
+	}
+}
+
+func TestPruneHeldFamiliesSkipsWhenNoSidecars(t *testing.T) {
+	// No sidecar metadata restored locally: do not delete (can't classify).
+	state := State{
+		Families:   map[string]int64{"mystery.git": 42},
+		FamilySigs: map[string]string{"mystery.git": "h"},
+	}
+	allSidecars := map[string][]core.SidecarMeta{}
+	if err := pruneHeldFamilies("tok", &state, allSidecars); err != nil {
+		t.Fatal(err)
+	}
+	if state.Families["mystery.git"] != 42 {
+		t.Fatalf("mystery.git should remain when sidecars missing, got %v", state.Families)
+	}
+}
+
+func TestPruneHeldFamiliesKeepsEligible(t *testing.T) {
+	state := State{
+		Families:   map[string]int64{"ok.git": 7},
+		FamilySigs: map[string]string{"ok.git": "o"},
+	}
+	allSidecars := map[string][]core.SidecarMeta{
+		"ok": {{RepoID: 1, Name: "a/b", Family: "ok", LicenseSPDX: "MIT"}},
+	}
+	if err := pruneHeldFamilies("tok", &state, allSidecars); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Families) != 1 || state.Families["ok.git"] != 7 {
+		t.Fatalf("ok.git should remain, got %v", state.Families)
+	}
+	if len(state.FamilySigs) != 1 {
+		t.Fatalf("ok.git sig should remain, got %v", state.FamilySigs)
+	}
+}
+
+func TestLatestRecordID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/records/100/versions/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte(`{"id":200}`))
+	}))
+	defer srv.Close()
+	old := zenodoBaseURL
+	zenodoBaseURL = srv.URL
+	defer func() { zenodoBaseURL = old }()
+	id, err := latestRecordID(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != 200 {
+		t.Fatalf("expected latest id 200, got %d", id)
+	}
+}

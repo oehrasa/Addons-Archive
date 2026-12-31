@@ -22,6 +22,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// zenodoBaseURL is the Zenodo API base; a variable so tests can point it at
+// a test server.
+var zenodoBaseURL = core.ZenodoBase
+
 type State struct {
 	Families   map[string]int64  `json:"families"`
 	FamilySigs map[string]string `json:"family_sigs"`
@@ -61,6 +65,9 @@ func run(root, token string) error {
 	names := loadFamilyNames(filepath.Join(root, "archive.db"))
 	allSidecars, err := core.LoadSidecars(root)
 	if err != nil {
+		return err
+	}
+	if err := pruneHeldFamilies(token, &state, allSidecars); err != nil {
 		return err
 	}
 	familiesDir := filepath.Join(root, "families")
@@ -301,7 +308,7 @@ func createDeposition(token string) (map[string]any, error) {
 	return api(token, "POST", core.ZenodoBase+"/deposit/depositions", map[string]any{})
 }
 func getDeposition(token string, id int64) (map[string]any, error) {
-	return api(token, "GET", fmt.Sprintf("%s/deposit/depositions/%d", core.ZenodoBase, id), nil)
+	return api(token, "GET", fmt.Sprintf("%s/deposit/depositions/%d", zenodoBaseURL, id), nil)
 }
 func newVersion(token string, id int64) (map[string]any, error) {
 	resp, err := api(token, "POST", fmt.Sprintf("%s/deposit/depositions/%d/actions/newversion", core.ZenodoBase, id), map[string]any{})
@@ -608,6 +615,75 @@ func deleteExistingFiles(token, bucket string, info map[string]any) {
 	}
 }
 
+// pruneHeldFamilies drops state entries for families that are no longer
+// publish-eligible (for example because a repo's license is no longer
+// allowlisted) and deletes their Zenodo records and files.
+func pruneHeldFamilies(token string, state *State, allSidecars map[string][]core.SidecarMeta) error {
+	var stale []string
+	for fam := range state.Families {
+		if state.Families[fam] == 0 {
+			continue
+		}
+		scs := allSidecars[core.FamilyKey(fam)]
+		if len(scs) == 0 {
+			// No sidecar metadata restored locally; skip to avoid deleting a
+			// record we cannot classify.
+			continue
+		}
+		if eligible, _ := core.FamilyPublishEligible(scs); eligible {
+			continue
+		}
+		stale = append(stale, fam)
+	}
+	sort.Strings(stale)
+	for _, fam := range stale {
+		if err := deleteFamilyRecord(token, state, fam); err != nil {
+			return err
+		}
+		fmt.Printf("pruned stale family %s from state\n", fam)
+	}
+	return nil
+}
+
+// deleteFamilyRecord deletes the Zenodo record (and its files) for family
+// and removes it from the state.
+func deleteFamilyRecord(token string, state *State, family string) error {
+	id := state.Families[family]
+	if id != 0 {
+		dep, err := getDeposition(token, id)
+		if err != nil {
+			return err
+		}
+		if bucket, ok := dep["links"].(map[string]any)["bucket"].(string); ok && bucket != "" {
+			deleteExistingFiles(token, bucket, dep)
+		}
+		if _, err := api(token, "DELETE", fmt.Sprintf("%s/records/%d", zenodoBaseURL, id), nil); err != nil {
+			return err
+		}
+	}
+	delete(state.Families, family)
+	delete(state.FamilySigs, family)
+	return nil
+}
+
+// latestRecordID resolves the latest published version of a Zenodo record.
+func latestRecordID(id int64) (int64, error) {
+	req, err := http.NewRequest("GET", fmt.Sprintf("%s/records/%d/versions/latest", zenodoBaseURL, id), nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", core.UserAgent)
+	var v map[string]any
+	if err := core.DoJSON(req, &v); err != nil {
+		return 0, err
+	}
+	idf, _ := v["id"].(float64)
+	if idf == 0 {
+		return 0, fmt.Errorf("record %d: no latest id", id)
+	}
+	return int64(idf), nil
+}
+
 func publishFamily(root, token string, state *State, family, title, sig string, sidecars []core.SidecarMeta) error {
 	if eligible, reason := core.FamilyPublishEligible(sidecars); !eligible {
 		return fmt.Errorf("refusing to publish held family %s: %s", family, reason)
@@ -629,6 +705,12 @@ func publishFamily(root, token string, state *State, family, title, sig string, 
 		}
 	}
 	if hasID && id != 0 {
+		// The saved state may point at an older version if a previous run
+		// published a newer version but failed before persisting state.
+		// Resolve to the latest published version so we extend the same chain.
+		if latest, lerr := latestRecordID(id); lerr == nil && latest != 0 {
+			id = latest
+		}
 		dep, e := getDeposition(token, id)
 		if e != nil {
 			return e
