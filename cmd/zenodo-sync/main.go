@@ -625,6 +625,10 @@ func publishFamily(root, token string, state *State, family, title, sig string, 
 		}
 		if dep["state"] == "done" {
 			info, err = newVersion(token, id)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "family newVersion failed (%v), creating fresh deposition\n", err)
+				info, err = createDeposition(token)
+			}
 		} else {
 			info = dep
 		}
