@@ -15,11 +15,6 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v5
 
@@ -49,6 +44,4 @@ jobs:
         env:
           DATA_ROOT: data
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_TOTAL: 8
         run: ./zenodo-sync

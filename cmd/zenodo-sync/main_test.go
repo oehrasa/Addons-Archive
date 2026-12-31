@@ -174,3 +174,28 @@ func TestUploadFile_SendsContentLength(t *testing.T) {
 		t.Fatalf("expected PUT /f.tar.gz, got %s %s", gotMethod, gotPath)
 	}
 }
+
+func TestShardIndexForStablePartition(t *testing.T) {
+	fams := []string{"a.git", "b.git", "c.git", "d.git", "e.git", "f.git", "g.git", "h.git"}
+	seen := map[string]int{}
+	for _, f := range fams {
+		i := shardIndexFor(f, 8)
+		if i < 0 || i >= 8 {
+			t.Fatalf("bad index %d", i)
+		}
+		seen[f] = i
+	}
+	// stable regardless of insertion/list order and independent
+	for _, f := range fams {
+		if shardIndexFor(f, 8) != seen[f] {
+			t.Fatalf("unstable shard for %s", f)
+		}
+	}
+	all := map[int]bool{}
+	for _, f := range fams {
+		all[shardIndexFor(f, 8)] = true
+	}
+	if len(all) == 0 {
+		t.Fatal("no shards assigned")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/url"
@@ -124,8 +125,8 @@ func run(root, token string) error {
 	}
 	if shardTotal > 1 {
 		var filtered []work
-		for i, w := range todo {
-			if i%shardTotal == shardIndex {
+		for _, w := range todo {
+			if shardIndexFor(w.fam, shardTotal) == shardIndex {
 				filtered = append(filtered, w)
 			}
 		}
@@ -181,6 +182,15 @@ func loadState(path string) State {
 func saveState(path string, s State) {
 	b, _ := json.MarshalIndent(s, "", " ")
 	os.WriteFile(path, b, 0o644)
+}
+
+func shardIndexFor(family string, total int) int {
+	if total <= 1 {
+		return 0
+	}
+	h := fnv.New32a()
+	h.Write([]byte(family))
+	return int(h.Sum32() % uint32(total))
 }
 
 func familySignature(root, dir string, sidecars []core.SidecarMeta) (string, error) {
