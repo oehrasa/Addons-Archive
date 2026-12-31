@@ -637,32 +637,39 @@ func pruneHeldFamilies(token string, state *State, allSidecars map[string][]core
 	}
 	sort.Strings(stale)
 	for _, fam := range stale {
-		if err := deleteFamilyRecord(token, state, fam); err != nil {
-			return err
+		id := state.Families[fam]
+		if id != 0 {
+			if err := deleteFamilyRecord(token, id); err != nil {
+				// Zenodo does not allow deleting published records through the
+				// API with a deposit token (403); the state is still pruned so
+				// sync can continue, and the record is logged for manual removal.
+				fmt.Fprintf(os.Stderr, "warning: could not delete Zenodo record %d for %s: %v\n", id, fam, err)
+				fmt.Fprintf(os.Stderr, "  delete it manually at https://zenodo.org/records/%d\n", id)
+			} else {
+				fmt.Printf("pruned stale family %s (record %d deleted)\n", fam, id)
+			}
 		}
-		fmt.Printf("pruned stale family %s from state\n", fam)
+		delete(state.Families, fam)
+		delete(state.FamilySigs, fam)
 	}
 	return nil
 }
 
-// deleteFamilyRecord deletes the Zenodo record (and its files) for family
-// and removes it from the state.
-func deleteFamilyRecord(token string, state *State, family string) error {
-	id := state.Families[family]
-	if id != 0 {
-		dep, err := getDeposition(token, id)
-		if err != nil {
-			return err
-		}
-		if bucket, ok := dep["links"].(map[string]any)["bucket"].(string); ok && bucket != "" {
-			deleteExistingFiles(token, bucket, dep)
-		}
-		if _, err := api(token, "DELETE", fmt.Sprintf("%s/records/%d", zenodoBaseURL, id), nil); err != nil {
-			return err
-		}
+// deleteFamilyRecord deletes the Zenodo record (and its files) for id.
+func deleteFamilyRecord(token string, id int64) error {
+	if id == 0 {
+		return nil
 	}
-	delete(state.Families, family)
-	delete(state.FamilySigs, family)
+	dep, err := getDeposition(token, id)
+	if err != nil {
+		return err
+	}
+	if bucket, ok := dep["links"].(map[string]any)["bucket"].(string); ok && bucket != "" {
+		deleteExistingFiles(token, bucket, dep)
+	}
+	if _, err := api(token, "DELETE", fmt.Sprintf("%s/records/%d", zenodoBaseURL, id), nil); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -312,3 +312,37 @@ func TestLatestRecordID(t *testing.T) {
 		t.Fatalf("expected latest id 200, got %d", id)
 	}
 }
+
+func TestPruneHeldFamiliesDeleteFailureStillPrunes(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/deposit/depositions/42", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"links":{"bucket":"` + srv.URL + `/bucket"},"files":[]}`))
+	})
+	mux.HandleFunc("/records/42", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"status":403,"message":"Permission denied."}`))
+	})
+	old := zenodoBaseURL
+	zenodoBaseURL = srv.URL
+	defer func() { zenodoBaseURL = old }()
+
+	state := State{
+		Families:   map[string]int64{"held.git": 42, "ok.git": 7},
+		FamilySigs: map[string]string{"held.git": "h", "ok.git": "o"},
+	}
+	allSidecars := map[string][]core.SidecarMeta{
+		"held": {{RepoID: 2, Name: "x/y", Family: "held", LicenseSPDX: "ALL-RIGHTS-RESERVED"}},
+		"ok":   {{RepoID: 1, Name: "a/b", Family: "ok", LicenseSPDX: "MIT"}},
+	}
+	if err := pruneHeldFamilies("tok", &state, allSidecars); err != nil {
+		t.Fatalf("prune should not fail on delete 403: %v", err)
+	}
+	if _, ok := state.Families["held.git"]; ok {
+		t.Error("held.git should still be pruned from state")
+	}
+	if _, ok := state.Families["ok.git"]; !ok {
+		t.Error("ok.git should remain in state")
+	}
+}
