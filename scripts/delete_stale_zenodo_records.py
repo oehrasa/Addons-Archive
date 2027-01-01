@@ -93,6 +93,11 @@ def delete_record(rid, token, reason, delay, dry_run):
     if dry_run:
         print(f"[dry-run] POST {url} reason={reason}")
         return "dry"
+    # Skip records that are already deleted (410 tombstone).
+    get_status, _ = api_request("GET", f"{BASE}/records/{rid}", token=token)
+    if get_status == 410:
+        print(f"[already-deleted] {rid}")
+        return "already_deleted"
     status, raw = api_request("POST", url, token=token, payload={"reason": reason})
     text = raw.decode("utf-8", "replace").strip()
     if status == 200:
@@ -101,6 +106,9 @@ def delete_record(rid, token, reason, delay, dry_run):
     if status == 201:
         print(f"[submitted-not-deleted] {rid}: {text[:200]}")
         return "submitted"
+    if status in (400, 409) and "deletion status" in text.lower():
+        print(f"[already-deleted] {rid}: {text[:200]}")
+        return "already_deleted"
     print(f"[failed] {rid}: http {status}: {text[:300]}")
     return "failed"
 
@@ -123,7 +131,7 @@ def main():
         ids = ids[: args.limit]
     print(f"records: {len(ids)} reason: {args.reason} dry_run: {args.dry_run}", flush=True)
 
-    counts = {"deleted": 0, "submitted": 0, "failed": 0, "dry": 0}
+    counts = {"deleted": 0, "already_deleted": 0, "submitted": 0, "failed": 0, "dry": 0}
     for i, rid in enumerate(ids, 1):
         result = delete_record(rid, token, args.reason, args.delay, args.dry_run)
         counts[result] += 1
