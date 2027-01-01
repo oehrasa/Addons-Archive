@@ -123,13 +123,15 @@ func metaFromInfo(name string, info map[string]any) core.SidecarMeta {
 	}
 }
 
-func syncSidecar(root string, meta core.SidecarMeta) error {
+// syncSidecar updates the repo sidecar (meta.json + README.md) when needed and
+// returns the sidecar's fetched_at timestamp to store in the DB.
+func syncSidecar(root string, meta core.SidecarMeta) (string, error) {
 	dir, err := core.SidecarDir(root, meta.Name)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	metaPath := core.SidecarMetaPath(root, meta.Name)
 	readmePath := core.SidecarReadmePath(root, meta.Name)
@@ -145,14 +147,17 @@ func syncSidecar(root string, meta core.SidecarMeta) error {
 		readmeExists = true
 	}
 	if !metaChanged && (readmeExists || (oldErr == nil && old.NoReadme)) {
-		return nil
+		if oldErr == nil {
+			return old.FetchedAt, nil
+		}
+		return "", nil
 	}
 	fetched := false
 	if !readmeExists || metaChanged {
 		data, rerr := core.FetchReadme(meta.Name)
 		if rerr == nil && len(data) > 0 {
 			if err := os.WriteFile(readmePath, data, 0o644); err != nil {
-				return err
+				return "", err
 			}
 			meta.NoReadme = false
 			fetched = true
@@ -167,10 +172,10 @@ func syncSidecar(root string, meta core.SidecarMeta) error {
 	if metaChanged || fetched {
 		meta.FetchedAt = time.Now().UTC().Format(time.RFC3339)
 		if err := core.WriteSidecarMeta(metaPath, meta); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return nil
+	return meta.FetchedAt, nil
 }
 
 func run(root string, limit int) error {
@@ -267,7 +272,10 @@ func run(root string, limit int) error {
 		db.Exec(`UPDATE repos SET name=?, fails=0, last_fail=NULL, reason=NULL WHERE id=?`, full, rid)
 		var family sql.NullString
 		db.QueryRow(`SELECT family FROM repos WHERE id=?`, rid).Scan(&family)
-		url := info["clone_url"].(string)
+		url, _ := info["clone_url"].(string)
+		if url == "" {
+			url = "https://github.com/" + full + ".git"
+		}
 		meta := metaFromInfo(full, info)
 		entries := catalogByRepo[strings.ToLower(full)]
 		if strings.ToLower(name) != strings.ToLower(full) {
@@ -309,6 +317,18 @@ func run(root string, limit int) error {
 			}
 			authorsJSON, _ := json.Marshal(meta.Authors)
 			featuresJSON, _ := json.Marshal(meta.Features)
+			sidecarTS := ""
+			if fam != "" {
+				if ts, serr := syncSidecar(root, meta); serr != nil {
+					fmt.Printf("sidecar failed %s: %v\n", j.full, serr)
+				} else {
+					sidecarTS = ts
+				}
+			}
+			var tsArg any
+			if sidecarTS != "" {
+				tsArg = sidecarTS
+			}
 			mu.Lock()
 			if ferr != nil {
 				gitFailures = append(gitFailures, j.full)
@@ -318,15 +338,10 @@ func run(root string, limit int) error {
 				fmt.Printf("ok %s\n", j.full)
 			}
 			if fam != "" {
-				db.Exec(`UPDATE repos SET license=?, license_name=?, description=?, authors_json=?, mc_version=?, features_json=?, readme_fetched_at=? WHERE id=?`,
-					meta.LicenseSPDX, meta.LicenseName, meta.Description, string(authorsJSON), meta.MCVersion, string(featuresJSON), time.Now().UTC().Format(time.RFC3339), j.rid)
+				db.Exec(`UPDATE repos SET license=?, license_name=?, description=?, authors_json=?, mc_version=?, features_json=?, readme_fetched_at=COALESCE(?, readme_fetched_at) WHERE id=?`,
+					meta.LicenseSPDX, meta.LicenseName, meta.Description, string(authorsJSON), meta.MCVersion, string(featuresJSON), tsArg, j.rid)
 			}
 			mu.Unlock()
-			if fam != "" {
-				if serr := syncSidecar(root, meta); serr != nil {
-					fmt.Printf("sidecar failed %s: %v\n", j.full, serr)
-				}
-			}
 		}()
 	}
 	wg.Wait()

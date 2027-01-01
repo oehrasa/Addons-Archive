@@ -139,11 +139,26 @@ func run(root, family string) error {
 }
 func findRecord(title string) (map[string]any, error) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
-	req, _ := http.NewRequest("GET", core.ZenodoBase+"/records?q="+q+"&size=1&sort=mostrecent", nil)
-	req.Header.Set("User-Agent", core.UserAgent)
 	var data map[string]any
-	if err := core.DoJSON(req, &data); err != nil {
-		return nil, err
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(5*attempt) * time.Second)
+		}
+		req, _ := http.NewRequest("GET", core.ZenodoBase+"/records?q="+q+"&size=1&sort=mostrecent", nil)
+		req.Header.Set("User-Agent", core.UserAgent)
+		err := core.DoJSON(req, &data)
+		if err == nil {
+			last = nil
+			break
+		}
+		last = err
+		if hs, ok := err.(*core.HTTPStatus); ok && hs.Code != 429 && hs.Code < 500 {
+			return nil, err
+		}
+	}
+	if last != nil {
+		return nil, last
 	}
 	hits, _ := data["hits"].(map[string]any)
 	items, _ := hits["hits"].([]any)

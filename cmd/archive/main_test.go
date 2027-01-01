@@ -107,8 +107,12 @@ func TestSyncSidecarNoReadmeStable(t *testing.T) {
 	fresh := meta
 	fresh.NoReadme = false
 	fresh.FetchedAt = ""
-	if err := syncSidecar(root, fresh); err != nil {
+	ts, err := syncSidecar(root, fresh)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if ts != meta.FetchedAt {
+		t.Fatalf("expected returned timestamp %q, got %q", meta.FetchedAt, ts)
 	}
 	after, err := core.ReadSidecarMeta(core.SidecarMetaPath(root, "a/b"))
 	if err != nil {
