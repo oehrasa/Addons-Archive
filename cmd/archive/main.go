@@ -134,6 +134,11 @@ func syncSidecar(root string, meta core.SidecarMeta) error {
 	metaPath := core.SidecarMetaPath(root, meta.Name)
 	readmePath := core.SidecarReadmePath(root, meta.Name)
 	old, oldErr := core.ReadSidecarMeta(metaPath)
+	if oldErr == nil {
+		// NoReadme is derived from the readme fetch below, not from repo
+		// metadata; preserve it so no-readme repos do not look changed forever.
+		meta.NoReadme = old.NoReadme
+	}
 	metaChanged := oldErr != nil || !core.SidecarMetaEqual(old, meta)
 	readmeExists := false
 	if st, err := os.Stat(readmePath); err == nil && st.Size() > 0 {

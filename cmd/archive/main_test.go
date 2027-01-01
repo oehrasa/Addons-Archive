@@ -89,3 +89,35 @@ func TestFetchCreatesMissingFamilyRepo(t *testing.T) {
 		t.Fatalf("expected live ref, got %q", refs)
 	}
 }
+
+func TestSyncSidecarNoReadmeStable(t *testing.T) {
+	root := t.TempDir()
+	meta := core.SidecarMeta{
+		RepoID:      1,
+		Name:        "a/b",
+		URL:         "https://github.com/a/b",
+		LicenseSPDX: "MIT",
+		NoReadme:    true,
+		FetchedAt:   "2026-01-01T00:00:00Z",
+	}
+	if err := core.WriteSidecarMeta(core.SidecarMetaPath(root, "a/b"), meta); err != nil {
+		t.Fatal(err)
+	}
+	// Repo metadata from GitHub has NoReadme=false (it is set by the readme fetch).
+	fresh := meta
+	fresh.NoReadme = false
+	fresh.FetchedAt = ""
+	if err := syncSidecar(root, fresh); err != nil {
+		t.Fatal(err)
+	}
+	after, err := core.ReadSidecarMeta(core.SidecarMetaPath(root, "a/b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.NoReadme {
+		t.Fatal("NoReadme should be preserved")
+	}
+	if after.FetchedAt != meta.FetchedAt {
+		t.Fatalf("expected fetched_at unchanged, got %q", after.FetchedAt)
+	}
+}
