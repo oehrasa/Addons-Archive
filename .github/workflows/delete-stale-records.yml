@@ -1,0 +1,39 @@
+name: delete-stale-records
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Zenodo removal reason"
+        required: true
+        default: "retracted"
+        type: choice
+        options:
+          - retracted
+          - copyright
+          - duplicate
+          - personal-data
+          - test-record
+      dry_run:
+        description: "Print what would be deleted without calling Zenodo"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  delete:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Delete stale Zenodo records
+        env:
+          ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
+        run: |
+          args=(scripts/stale_zenodo_records.json --reason "${{ inputs.reason }}")
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/delete_stale_zenodo_records.py "${args[@]}"
