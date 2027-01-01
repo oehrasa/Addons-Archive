@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -275,5 +276,70 @@ func TestLatestRecordID(t *testing.T) {
 	}
 	if id != 200 {
 		t.Fatalf("expected latest id 200, got %d", id)
+	}
+}
+
+func TestPublishFamilySkipsWhenLatestSignatureMatches(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/records/55/versions/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"id":100}`))
+	})
+	mux.HandleFunc("/records/100/files/repos.json/content", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"family":"fam","repos":[],"signature":"sig1"}`))
+	})
+	old := zenodoBaseURL
+	zenodoBaseURL = srv.URL
+	defer func() { zenodoBaseURL = old }()
+
+	state := State{
+		Families:   map[string]int64{"fam.git": 55},
+		FamilySigs: map[string]string{"fam.git": "old"},
+	}
+	err := publishFamily(t.TempDir(), "tok", &state, "fam.git", "title", "sig1", []core.SidecarMeta{
+		{RepoID: 1, Name: "a/b", Family: "fam", LicenseSPDX: "MIT"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Families["fam.git"] != 100 {
+		t.Fatalf("expected state id updated to latest 100, got %d", state.Families["fam.git"])
+	}
+	if state.FamilySigs["fam.git"] != "sig1" {
+		t.Fatalf("expected signature updated, got %q", state.FamilySigs["fam.git"])
+	}
+}
+
+func TestStateContentHash(t *testing.T) {
+	a := State{Families: map[string]int64{"a.git": 1}, FamilySigs: map[string]string{"a.git": "x"}}
+	b := State{Families: map[string]int64{"a.git": 1}, FamilySigs: map[string]string{"a.git": "y"}}
+	if stateContentHash(a) == stateContentHash(b) {
+		t.Fatal("expected hash to change with family_sigs")
+	}
+	c := State{Families: map[string]int64{"a.git": 1}, FamilySigs: map[string]string{"a.git": "x"}}
+	if stateContentHash(a) != stateContentHash(c) {
+		t.Fatal("expected stable hash")
+	}
+}
+
+func TestIsTransientError(t *testing.T) {
+	if !isTransientError(errors.New("http 503: busy")) {
+		t.Error("503 should be transient")
+	}
+	if !isTransientError(errors.New("http 429: slow down")) {
+		t.Error("429 should be transient")
+	}
+	if !isTransientError(&core.HTTPStatus{Code: 502}) {
+		t.Error("HTTPStatus 502 should be transient")
+	}
+	if isTransientError(errors.New("http 403: denied")) {
+		t.Error("403 should not be transient")
+	}
+	if isTransientError(&core.HTTPStatus{Code: 404}) {
+		t.Error("404 should not be transient")
+	}
+	if isTransientError(errors.New("draft missing bucket")) {
+		t.Error("broken draft should not be transient")
 	}
 }

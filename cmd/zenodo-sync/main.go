@@ -155,13 +155,13 @@ func run(root, token string) error {
 		done++
 		// checkpoint state to Zenodo so a timeout doesn't lose progress
 		if done%10 == 0 {
-			if err := syncMeta(root, token, &state, true); err != nil {
+			if err := syncMeta(root, token, &state); err != nil {
 				return err
 			}
 			saveState(statePath, state)
 		}
 	}
-	if err := syncMeta(root, token, &state, true); err != nil {
+	if err := syncMeta(root, token, &state); err != nil {
 		return err
 	}
 	saveState(statePath, state)
@@ -685,6 +685,93 @@ func latestRecordID(id int64) (int64, error) {
 	return 0, last
 }
 
+// isTransientError reports whether an API error is worth retrying.
+func isTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var hs *core.HTTPStatus
+	if errors.As(err, &hs) {
+		return hs.Code == 429 || hs.Code >= 500
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "http 429") || strings.Contains(msg, "http 5") {
+		return true
+	}
+	if strings.HasPrefix(msg, "http ") {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "bucket") || strings.Contains(lower, "published deposition") {
+		return false
+	}
+	return true
+}
+
+// publishedFamilySignature returns the family signature recorded in the
+// manifest (repos.json) of a published record. Older records without a
+// signature return "".
+func publishedFamilySignature(id int64) (string, error) {
+	url := fmt.Sprintf("%s/records/%d/files/repos.json/content", zenodoBaseURL, id)
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("User-Agent", core.UserAgent)
+		var m struct {
+			Signature string `json:"signature"`
+		}
+		err = core.DoJSON(req, &m)
+		if err == nil {
+			return m.Signature, nil
+		}
+		last = err
+		var hs *core.HTTPStatus
+		if errors.As(err, &hs) && hs.Code != 429 && hs.Code < 500 {
+			return "", err
+		}
+		time.Sleep(time.Duration(5*(attempt+1)) * time.Second)
+	}
+	return "", last
+}
+
+// newVersionOrFresh retries newVersion on transient failures and only creates a
+// fresh deposition when the source record is permanently unusable and
+// allowFresh is set. This prevents duplicate record chains on transient errors.
+func newVersionOrFresh(token string, id int64, allowFresh bool) (map[string]any, error) {
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(3*attempt) * time.Second)
+		}
+		info, err := newVersion(token, id)
+		if err == nil {
+			return info, nil
+		}
+		last = err
+		if isTransientError(err) {
+			continue
+		}
+		if allowFresh {
+			fmt.Fprintf(os.Stderr, "newVersion failed (%v), creating fresh deposition\n", err)
+			return createDeposition(token)
+		}
+		return nil, err
+	}
+	return nil, last
+}
+
+func stateContentHash(s State) string {
+	b, _ := json.Marshal(struct {
+		Families   map[string]int64  `json:"families"`
+		FamilySigs map[string]string `json:"family_sigs"`
+	}{s.Families, s.FamilySigs})
+	h := sha256.Sum256(b)
+	return fmt.Sprintf("%x", h[:])
+}
+
 func publishFamily(root, token string, state *State, family, title, sig string, sidecars []core.SidecarMeta) error {
 	if eligible, reason := core.FamilyPublishEligible(sidecars); !eligible {
 		return fmt.Errorf("refusing to publish held family %s: %s", family, reason)
@@ -712,16 +799,23 @@ func publishFamily(root, token string, state *State, family, title, sig string, 
 		if latest, lerr := latestRecordID(id); lerr == nil && latest != 0 {
 			id = latest
 		}
+		// Idempotency: if the latest published version already has this exact
+		// family signature, just adopt it in state instead of publishing a
+		// duplicate version.
+		if sig != "" {
+			if pubSig, serr := publishedFamilySignature(id); serr == nil && pubSig == sig {
+				state.Families[family] = id
+				state.FamilySigs[family] = sig
+				fmt.Printf("up-to-date %s (record %d)\n", title, id)
+				return nil
+			}
+		}
 		dep, e := getDeposition(token, id)
 		if e != nil {
 			return e
 		}
 		if dep["state"] == "done" {
-			info, err = newVersion(token, id)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "family newVersion failed (%v), creating fresh deposition\n", err)
-				info, err = createDeposition(token)
-			}
+			info, err = newVersionOrFresh(token, id, true)
 		} else {
 			info = dep
 		}
@@ -750,6 +844,7 @@ func publishFamily(root, token string, state *State, family, title, sig string, 
 	}
 
 	manifest := core.BuildManifest(family, sidecars, time.Now().UTC())
+	manifest.Signature = sig
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
@@ -785,7 +880,7 @@ func publishFamily(root, token string, state *State, family, title, sig string, 
 	return nil
 }
 
-func syncMeta(root, token string, state *State, force bool) error {
+func syncMeta(root, token string, state *State) error {
 	base := []string{"archive.db", "missing.md", "catalog.json"}
 	var files []string
 	for _, n := range base {
@@ -803,13 +898,28 @@ func syncMeta(root, token string, state *State, force bool) error {
 			changed = true
 		}
 	}
-	if !changed && !force {
+	if stateContentHash(*state) != state.MetaFiles["state-content"] {
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
 	meta := map[string]any{
 		"upload_type": "dataset", "title": "addon-archive-meta", "version": core.Today(),
 		"access_right": "open", "creators": []map[string]any{{"name": "addon-archive"}},
 		"description": "Archive database, missing report, catalog snapshot, and sync state.",
+	}
+	// Pin the meta record chain via META_RECORD_ID when starting without state.
+	if state.Meta == nil {
+		if v := strings.TrimSpace(os.Getenv("META_RECORD_ID")); v != "" {
+			var baseID int64
+			if _, err := fmt.Sscanf(v, "%d", &baseID); err == nil && baseID != 0 {
+				if latest, lerr := latestRecordID(baseID); lerr == nil && latest != 0 {
+					baseID = latest
+				}
+				state.Meta = &baseID
+			}
+		}
 	}
 	var info map[string]any
 	var err error
@@ -821,12 +931,9 @@ func syncMeta(root, token string, state *State, force bool) error {
 			return e
 		}
 		if dep["state"] == "done" {
-			info, err = newVersion(token, *state.Meta)
-			if err != nil {
-				// fallback: if draft resolution is broken, create a fresh meta deposition
-				fmt.Fprintf(os.Stderr, "meta newVersion failed (%v), creating fresh deposition\n", err)
-				info, err = createDeposition(token)
-			}
+			// When the meta record is pinned, never fork a duplicate concept on
+			// failure; return the error so the workflow can retry.
+			info, err = newVersionOrFresh(token, *state.Meta, os.Getenv("META_RECORD_ID") == "")
 		} else {
 			info = dep
 		}
@@ -839,6 +946,7 @@ func syncMeta(root, token string, state *State, force bool) error {
 	bucket, _ := links["bucket"].(string)
 	// save state with meta id before uploading
 	state.Meta = &id
+	state.MetaFiles["state-content"] = stateContentHash(*state)
 	state.MetaFiles["zenodo-state.json"] = "pending"
 	saveState(filepath.Join(root, "zenodo-state.json"), *state)
 	files = append(files, "zenodo-state.json")

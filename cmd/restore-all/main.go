@@ -3,16 +3,28 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"addons-archive/internal/core"
 )
+
+const restoreWorkers = 4
+
+// retryWait is the sleep function used between retries; overridden in tests.
+var retryWait = func(attempt int) time.Duration { return time.Duration(min(5*attempt, 30)) * time.Second }
+
+// zenodoBase is the Zenodo API base; a variable so tests can point it at a
+// test server.
+var zenodoBase = core.ZenodoBase
 
 func main() {
 	root := os.Getenv("DATA_ROOT")
@@ -25,21 +37,55 @@ func main() {
 		os.Exit(1)
 	}
 }
-func fetchJSON(u string) (map[string]any, error) {
-	req, _ := http.NewRequest("GET", u, nil)
-	req.Header.Set("User-Agent", core.UserAgent)
-	var v map[string]any
-	return v, core.DoJSON(req, &v)
+
+func isTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	var hs *core.HTTPStatus
+	if errors.As(err, &hs) {
+		return hs.Code == 429 || hs.Code >= 500
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "http 404") || strings.Contains(msg, "http 410") {
+		return false
+	}
+	return true
 }
+
+func fetchJSONRetry(u string) (map[string]any, error) {
+	var last error
+	for attempt := 0; attempt < 6; attempt++ {
+		if attempt > 0 {
+			time.Sleep(retryWait(attempt))
+		}
+		req, _ := http.NewRequest("GET", u, nil)
+		req.Header.Set("User-Agent", core.UserAgent)
+		var v map[string]any
+		err := core.DoJSON(req, &v)
+		if err == nil {
+			return v, nil
+		}
+		last = err
+		if !isTransient(err) {
+			return nil, err
+		}
+	}
+	return nil, last
+}
+
 func download(u, dest string) error {
 	var last error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt*5) * time.Second)
 		}
 		last = downloadOnce(u, dest)
 		if last == nil {
 			return nil
+		}
+		if !isTransient(last) {
+			return last
 		}
 	}
 	return last
@@ -77,10 +123,23 @@ func downloadOnce(u, dest string) error {
 	}
 	return nil
 }
+
 func findRecord(title string) (map[string]any, error) {
 	q := url.QueryEscape(fmt.Sprintf(`title:"%s"`, title))
-	return fetchJSON(core.ZenodoBase + "/records?q=" + q + "&size=1&sort=mostrecent")
+	return fetchJSONRetry(zenodoBase + "/records?q=" + q + "&size=1&sort=mostrecent")
 }
+
+func findMeta() (map[string]any, error) {
+	if id := strings.TrimSpace(os.Getenv("META_RECORD_ID")); id != "" {
+		rec, err := fetchJSONRetry(zenodoBase + "/records/" + url.PathEscape(id) + "/versions/latest")
+		if err != nil {
+			return nil, fmt.Errorf("meta record %s: %w", id, err)
+		}
+		return rec, nil
+	}
+	return findRecord("addon-archive-meta")
+}
+
 func recFiles(rec map[string]any) map[string]string {
 	out := map[string]string{}
 	hits, _ := rec["hits"].(map[string]any)
@@ -103,9 +162,57 @@ func recFiles(rec map[string]any) map[string]string {
 	}
 	return out
 }
+
+func restoreFamily(root, family string, recID int64) error {
+	rec, err := fetchJSONRetry(fmt.Sprintf("%s/records/%d", zenodoBase, recID))
+	if err != nil {
+		return err
+	}
+	var rf map[string]string
+	if files, ok := rec["files"].([]any); ok {
+		rf = map[string]string{}
+		for _, f := range files {
+			m, _ := f.(map[string]any)
+			key, _ := m["key"].(string)
+			links, _ := m["links"].(map[string]any)
+			self, _ := links["self"].(string)
+			if key != "" {
+				rf[key] = self
+			}
+		}
+	} else {
+		rf = recFiles(rec)
+	}
+	tarName := family + ".tar.gz"
+	u := rf[tarName]
+	if u == "" {
+		u = rf[family]
+	}
+	if u == "" {
+		return fmt.Errorf("no tarball in record %d", recID)
+	}
+	tmp, err := os.CreateTemp("", "fam-*.tar.gz")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpName)
+	if err := download(u, tmpName); err != nil {
+		return err
+	}
+	if err := core.SafeExtract(tmpName, filepath.Join(root, "families")); err != nil {
+		return err
+	}
+	if err := core.RestoreSidecarsFromRecord(root, family, rf, download); err != nil {
+		return fmt.Errorf("sidecar restore: %w", err)
+	}
+	return nil
+}
+
 func run(root string) error {
 	os.MkdirAll(filepath.Join(root, "families"), 0o755)
-	meta, err := findRecord("addon-archive-meta")
+	meta, err := findMeta()
 	if err != nil {
 		return err
 	}
@@ -117,7 +224,7 @@ func run(root string) error {
 	for _, name := range []string{"archive.db", "zenodo-state.json", "missing.md", "catalog.json"} {
 		if u, ok := files[name]; ok {
 			if err := download(u, filepath.Join(root, name)); err != nil {
-				return err
+				return fmt.Errorf("restore %s: %w", name, err)
 			}
 			fmt.Println("restored " + name)
 		}
@@ -134,49 +241,44 @@ func run(root string) error {
 	if err := json.Unmarshal(b, &state); err != nil {
 		return err
 	}
+	type job struct {
+		family string
+		recID  int64
+	}
+	var jobs []job
 	for family, recID := range state.Families {
 		target := filepath.Join(root, "families", family)
 		if _, err := os.Stat(target); err == nil {
 			continue
 		}
-		rec, err := fetchJSON(fmt.Sprintf("%s/records/%d", core.ZenodoBase, recID))
-		if err != nil {
-			fmt.Println("skip " + family + ": " + err.Error())
-			continue
-		}
-		// recFiles expects either top-level files or hits; handle top-level
-		rf := map[string]string{}
-		for _, f := range rec["files"].([]any) {
-			m := f.(map[string]any)
-			rf[m["key"].(string)] = m["links"].(map[string]any)["self"].(string)
-		}
-		tarName := family + ".tar.gz"
-		u := rf[tarName]
-		if u == "" {
-			u = rf[family]
-		}
-		if u == "" {
-			fmt.Println("skip " + family + ": no tarball in record")
-			continue
-		}
-		tmp, err := os.CreateTemp("", "fam-*.tar.gz")
-		if err != nil {
-			return err
-		}
-		tmp.Close()
-		if err := download(u, tmp.Name()); err != nil {
-			os.Remove(tmp.Name())
-			return err
-		}
-		if err := core.SafeExtract(tmp.Name(), filepath.Join(root, "families")); err != nil {
-			os.Remove(tmp.Name())
-			return err
-		}
-		os.Remove(tmp.Name())
-		if err := core.RestoreSidecarsFromRecord(root, family, rf, download); err != nil {
-			fmt.Printf("sidecar restore failed %s: %v\n", family, err)
-		}
-		fmt.Println("restored " + family)
+		jobs = append(jobs, job{family, recID})
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	sem := make(chan struct{}, restoreWorkers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []string
+	for _, j := range jobs {
+		j := j
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := restoreFamily(root, j.family, j.recID); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: %v", j.family, err))
+				mu.Unlock()
+				return
+			}
+			fmt.Println("restored " + j.family)
+		}()
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		return fmt.Errorf("restore failed for %d/%d families: %s", len(errs), len(jobs), errs[0])
 	}
 	return nil
 }

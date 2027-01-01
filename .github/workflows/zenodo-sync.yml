@@ -32,7 +32,16 @@ jobs:
       - name: Restore archive state from Zenodo
         env:
           DATA_ROOT: data
-        run: ./restore-all
+          META_RECORD_ID: ${{ vars.ZENODO_META_RECORD_ID || '25855358' }}
+        run: |
+          for attempt in 1 2 3; do
+            if ./restore-all; then
+              exit 0
+            fi
+            echo "restore-all attempt $attempt failed; retrying in 60s"
+            sleep 60
+          done
+          exit 1
 
       - name: Archive
         env:
@@ -44,6 +53,7 @@ jobs:
         env:
           DATA_ROOT: data
           ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
+          META_RECORD_ID: ${{ vars.ZENODO_META_RECORD_ID || '25855358' }}
         run: |
           # Retry transient Zenodo failures (429/5xx); state is checkpointed
           # locally so a retry resumes instead of redoing finished families.

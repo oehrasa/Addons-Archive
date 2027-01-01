@@ -319,6 +319,7 @@ type FamilyManifest struct {
 	Family      string         `json:"family"`
 	Repos       []ManifestRepo `json:"repos"`
 	GeneratedAt string         `json:"generated_at"`
+	Signature   string         `json:"signature,omitempty"`
 }
 
 func BuildManifest(family string, sidecars []SidecarMeta, generatedAt time.Time) FamilyManifest {
