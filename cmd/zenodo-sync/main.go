@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -67,9 +68,10 @@ func run(root, token string) error {
 	if err != nil {
 		return err
 	}
-	if err := pruneHeldFamilies(token, &state, allSidecars); err != nil {
+	if err := pruneHeldFamilies(&state, allSidecars); err != nil {
 		return err
 	}
+	saveState(statePath, state)
 	familiesDir := filepath.Join(root, "families")
 	entries, err := os.ReadDir(familiesDir)
 	if err != nil {
@@ -255,10 +257,16 @@ func loadFamilyNames(dbPath string) map[string]string {
 
 func api(token, method, url string, body any) (map[string]any, error) {
 	var last error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		v, status, err := apiOnce(token, method, url, body)
 		if err == nil {
 			return v, nil
+		}
+		if status == 429 {
+			// Rate limited: back off and retry.
+			last = err
+			time.Sleep(time.Duration(15*(attempt+1)) * time.Second)
+			continue
 		}
 		if status >= 400 && status < 500 {
 			return nil, err
@@ -618,7 +626,7 @@ func deleteExistingFiles(token, bucket string, info map[string]any) {
 // pruneHeldFamilies drops state entries for families that are no longer
 // publish-eligible (for example because a repo's license is no longer
 // allowlisted) and deletes their Zenodo records and files.
-func pruneHeldFamilies(token string, state *State, allSidecars map[string][]core.SidecarMeta) error {
+func pruneHeldFamilies(state *State, allSidecars map[string][]core.SidecarMeta) error {
 	var stale []string
 	for fam := range state.Families {
 		if state.Families[fam] == 0 {
@@ -638,57 +646,43 @@ func pruneHeldFamilies(token string, state *State, allSidecars map[string][]core
 	sort.Strings(stale)
 	for _, fam := range stale {
 		id := state.Families[fam]
-		if id != 0 {
-			if err := deleteFamilyRecord(token, id); err != nil {
-				// Zenodo does not allow deleting published records through the
-				// API with a deposit token (403); the state is still pruned so
-				// sync can continue, and the record is logged for manual removal.
-				fmt.Fprintf(os.Stderr, "warning: could not delete Zenodo record %d for %s: %v\n", id, fam, err)
-				fmt.Fprintf(os.Stderr, "  delete it manually at https://zenodo.org/records/%d\n", id)
-			} else {
-				fmt.Printf("pruned stale family %s (record %d deleted)\n", fam, id)
-			}
-		}
+		// Zenodo only allows deleting published records via its web UI (within
+		// 30 days of publication); the REST API rejects it with 403. Prune the
+		// state and log the record URL for manual removal.
+		fmt.Printf("pruned stale family %s (record %d): delete manually at https://zenodo.org/records/%d\n", fam, id, id)
 		delete(state.Families, fam)
 		delete(state.FamilySigs, fam)
 	}
 	return nil
 }
 
-// deleteFamilyRecord deletes the Zenodo record (and its files) for id.
-func deleteFamilyRecord(token string, id int64) error {
-	if id == 0 {
-		return nil
-	}
-	dep, err := getDeposition(token, id)
-	if err != nil {
-		return err
-	}
-	if bucket, ok := dep["links"].(map[string]any)["bucket"].(string); ok && bucket != "" {
-		deleteExistingFiles(token, bucket, dep)
-	}
-	if _, err := api(token, "DELETE", fmt.Sprintf("%s/records/%d", zenodoBaseURL, id), nil); err != nil {
-		return err
-	}
-	return nil
-}
-
-// latestRecordID resolves the latest published version of a Zenodo record.
+// latestRecordID resolves the latest published version of a Zenodo record,
+// retrying transient rate-limit/server errors.
 func latestRecordID(id int64) (int64, error) {
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/records/%d/versions/latest", zenodoBaseURL, id), nil)
-	if err != nil {
-		return 0, err
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		req, err := http.NewRequest("GET", fmt.Sprintf("%s/records/%d/versions/latest", zenodoBaseURL, id), nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("User-Agent", core.UserAgent)
+		var v map[string]any
+		err = core.DoJSON(req, &v)
+		if err == nil {
+			idf, _ := v["id"].(float64)
+			if idf == 0 {
+				return 0, fmt.Errorf("record %d: no latest id", id)
+			}
+			return int64(idf), nil
+		}
+		last = err
+		var hs *core.HTTPStatus
+		if errors.As(err, &hs) && hs.Code != 429 && hs.Code < 500 {
+			return 0, err
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Second)
 	}
-	req.Header.Set("User-Agent", core.UserAgent)
-	var v map[string]any
-	if err := core.DoJSON(req, &v); err != nil {
-		return 0, err
-	}
-	idf, _ := v["id"].(float64)
-	if idf == 0 {
-		return 0, fmt.Errorf("record %d: no latest id", id)
-	}
-	return int64(idf), nil
+	return 0, last
 }
 
 func publishFamily(root, token string, state *State, family, title, sig string, sidecars []core.SidecarMeta) error {
